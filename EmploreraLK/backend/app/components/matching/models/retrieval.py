@@ -117,6 +117,11 @@ class DenseJobIndex:
     def job_ids(self) -> tuple[Any, ...]:
         return tuple(self._job_ids)
 
+    @property
+    def jobs(self) -> tuple[Any, ...]:
+        """Job records attached to the index (None where a record is missing)."""
+        return tuple(self._jobs)
+
     def vectors_by_id(self) -> dict[Any, list[float]]:
         """Return the stored (normalized) vectors so unchanged jobs can be reused."""
         if self.size == 0:
@@ -130,12 +135,32 @@ class DenseJobIndex:
         self._jobs = [by_id.get(job_id) for job_id in self._job_ids]
         return self
 
-    def search(self, query_embedding: Sequence[float], top_k: int = 10) -> list[RetrievedJob]:
-        """Retrieve unique jobs using cosine similarity via normalized inner product."""
+    def search(
+        self,
+        query_embedding: Sequence[float],
+        top_k: int = 10,
+        allowed_job_ids: Optional[Iterable[Any]] = None,
+    ) -> list[RetrievedJob]:
+        """Retrieve the top-k unique jobs by cosine similarity (normalized inner product).
+
+        ``allowed_job_ids`` restricts the search to those jobs (e.g. the jobs of
+        a candidate's target role); FAISS then returns the top-k among them.
+        """
         if top_k < 1:
             raise ValueError("top_k must be greater than zero")
         if self.size == 0:
             return []
+        params = None
+        limit = self.size
+        if allowed_job_ids is not None:
+            wanted = set(allowed_job_ids)
+            positions_allowed = [i for i, job_id in enumerate(self._job_ids) if job_id in wanted]
+            if not positions_allowed:
+                return []
+            faiss = self._faiss()
+            params = faiss.SearchParameters()
+            params.sel = faiss.IDSelectorBatch(self._numpy().asarray(positions_allowed, dtype="int64"))
+            limit = len(positions_allowed)
         np = self._numpy()
         query = np.asarray(list(query_embedding), dtype="float32")
         if query.ndim != 1 or query.size != self.dimension:
@@ -148,7 +173,11 @@ class DenseJobIndex:
         if norm == 0.0:
             raise ValueError("query embedding must not be zero-length")
 
-        scores, positions = self._index.search((query / norm).reshape(1, -1), min(top_k, self.size))
+        k = min(top_k, limit)
+        vector = (query / norm).reshape(1, -1)
+        scores, positions = (
+            self._index.search(vector, k, params=params) if params is not None else self._index.search(vector, k)
+        )
         results: list[RetrievedJob] = []
         seen_ids: set[Any] = set()
         for score, position in zip(scores[0], positions[0]):

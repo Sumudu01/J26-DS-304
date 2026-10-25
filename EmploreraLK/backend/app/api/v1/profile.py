@@ -120,6 +120,10 @@ async def upload_cv(
     record.set_parsed_data(parsed_cv)
     db.add(record)
     try:
+        db.flush()
+        # Read the id before commit: after commit SQLAlchemy reloads expired
+        # attributes, which fails if a concurrent "Remove CV" deleted the row.
+        cv_id = record.id
         db.commit()
     except Exception:
         db.rollback()
@@ -131,7 +135,7 @@ async def upload_cv(
     return {
         "filename": cv.filename,
         "cv": parsed_cv,
-        "cv_id": record.id,
+        "cv_id": cv_id,
         "download_url": "/api/profile/cv/download",
         "user": _user_to_response(user),
     }

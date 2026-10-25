@@ -257,3 +257,233 @@ def test_quota_error_is_explained():
     response = _FakeResponse(403, {"error": {"errors": [{"reason": "storageQuotaExceeded"}], "message": "quota"}})
     with pytest.raises(RuntimeError, match="OAuth token"):
         _GoogleDrive._raise_for_status(response, "upload the CV")
+
+
+def _sqlite_job_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.models.job_posting import JobPosting
+    engine = create_engine("sqlite://")
+    JobPosting.__table__.create(engine)
+    Session = sessionmaker(bind=engine)
+    with Session() as setup:
+        setup.add_all([
+            JobPosting(job_id="a", title="Backend Developer", company="X", job_link="l1",
+                       status="collected", description_raw="Build REST APIs in Python"),
+            JobPosting(job_id="b", title="Accountant", company="Y", job_link="l2", status="processed",
+                       skills_processed=json.dumps({"canonical_skills": ["Excel"]})),
+        ])
+        setup.commit()
+    return Session
+
+
+def test_indexed_jobs_stay_readable_after_the_build_session_closes():
+    # The warm-up thread builds the index in its own session and closes it;
+    # requests later read job fields from the cached index.
+    Session = _sqlite_job_session()
+    db = Session()
+    result = embeddings.embed_processed_job_postings(db, model=FakeEncoder({}))
+    db.close()
+    assert sorted(job.title for job, _ in result) == ["Accountant", "Backend Developer"]
+    assert {job.status for job, _ in result} == {"collected", "processed"}
+
+
+def test_jobs_attached_from_disk_survive_a_rollback_on_the_loading_session():
+    from app.components.matching.services.pipeline import _detach
+    from app.models.job_posting import JobPosting
+    Session = _sqlite_job_session()
+    db = Session()
+    jobs = _detach(db, db.query(JobPosting).all())
+    db.rollback()  # e.g. the caller releasing its connection before ML work
+    db.close()
+    assert sorted(job.title for job in jobs) == ["Accountant", "Backend Developer"]
+
+
+def test_recommendation_threshold_adapts_to_each_profile():
+    from app.components.matching.services.pipeline import recommendation_threshold
+    rich = [0.70, 0.68, 0.66] + [0.60] * 20 + [0.55] * 10   # high baseline (detailed CV)
+    sparse = [0.59, 0.57, 0.56] + [0.47] * 20 + [0.42] * 10  # low baseline (1 skill)
+    for scores in (rich, sparse):
+        cut = recommendation_threshold(scores)
+        assert sum(s >= cut for s in scores) == 3          # only the stand-out jobs
+    assert recommendation_threshold([0.45, 0.44, 0.40, 0.30]) == 0.50  # nothing fits well
+
+
+def test_recommend_jobs_from_db_counts_and_lists_only_recommended(monkeypatch):
+    from app.components.matching.services import pipeline
+    jobs = [{"id": i, "title": f"Job {i}"} for i in range(1, 7)]
+    # job 1 and 2 clearly closer to the query vector [1, 0, 0] than the rest
+    vectors = [[1, 0.1, 0], [1, 0.2, 0], [0.6, 0.8, 0], [0.55, 0.83, 0], [0.5, 0.86, 0], [0.52, 0.85, 0]]
+    index = DenseJobIndex.build(zip(jobs, vectors))
+
+    class QueryEncoder(FakeEncoder):
+        def encode(self, texts, **kw):
+            return np.asarray([1.0, 0.0, 0.0], dtype="float32")
+
+    monkeypatch.setattr(pipeline, "_load_seeker", lambda db, **kw: object())
+    monkeypatch.setattr(pipeline, "_candidate_profile", lambda db, c: {"target_role": "Backend developer"})
+    monkeypatch.setattr(pipeline, "RECOMMEND_MIN_SIMILARITY", 0.0)
+    ce = FakeCrossEncoder({f"Job title: Job {i}": 0.0 for i in range(1, 7)})
+    out = pipeline.recommend_jobs_from_db(None, candidate_id=1, job_index=index, embedding_model=QueryEncoder({}),
+                                          cross_encoder=ce, reasoning_top_k=None, top_k=50, page_size=12)
+    assert out["total_available"] == 6
+    assert out["total_recommended"] == 2
+    assert sorted(item["job_id"] for item in out["items"]) == [1, 2]
+
+
+_STUDENT = {"current_role": "", "cv": {
+    "text": "BSc (Hons) in Information Technology 2023 – Present. Data Science undergraduate.",
+    "projects": "02/2025 - 05/2025 Elder Home Management System"}}
+_SENIOR = {"current_role": "Senior Data Engineer", "cv": {
+    "work_experience": "Data Engineer 2016 - 2020; Senior Data Engineer 2020 - Present", "text": "MSc Data Science"}}
+_SENIOR_JOB = {"id": 1, "title": "Senior Data Engineer",
+               "description_raw": "Minimum 5+ years of experience in data engineering. BSc in Computer Science."}
+_INTERN_JOB = {"id": 2, "title": "Data Engineer Intern",
+               "description_raw": "Open to undergraduates following a degree in IT."}
+
+
+def test_candidate_level_uses_work_history_not_project_dates():
+    from app.components.matching.models.suitability import candidate_profile
+    student = candidate_profile(_STUDENT)
+    assert student["years"] == 0 and student["studying"] and student["level_rank"] == 0
+    senior = candidate_profile(_SENIOR)
+    assert senior["level_rank"] == 3 and senior["years"] >= 9 and senior["degree"] == "master"
+
+
+def test_senior_role_is_a_stretch_for_entry_level_but_strong_for_senior():
+    from app.components.matching.models.suitability import assess, candidate_profile
+    student, senior = candidate_profile(_STUDENT), candidate_profile(_SENIOR)
+    stretch = assess(_SENIOR_JOB, student)
+    assert stretch["fit"] == "stretch" and stretch["suitability"] < 0.5
+    assert any("5+ years" in reason for reason in stretch["reasons"])
+    assert assess(_SENIOR_JOB, senior)["fit"] == "strong"
+    assert assess(_INTERN_JOB, student)["fit"] == "strong"
+    assert assess(_INTERN_JOB, senior)["fit"] != "strong"     # clearly over-qualified
+
+
+def test_associate_lead_title_counts_as_lead_not_junior():
+    from app.components.matching.models.suitability import job_requirements
+    assert job_requirements({"title": "Associate Lead - Data Science"})["level_rank"] == 4
+
+
+def test_reranking_demotes_semantically_similar_but_unsuitable_job():
+    from app.components.matching.models.suitability import assess, candidate_profile
+    student = candidate_profile(_STUDENT)
+    retrieved = [RetrievedJob(1, 0.72, _SENIOR_JOB), RetrievedJob(2, 0.64, _INTERN_JOB)]
+    ce = FakeCrossEncoder({"Job title: Senior Data Engineer": -3.0, "Job title: Data Engineer Intern": -5.0})
+    fits = {hit.job_id: assess(hit.job, student) for hit in retrieved}
+    without = rerank_jobs("Target role: Data Engineer", retrieved, model=ce)
+    with_fit = rerank_jobs("Target role: Data Engineer", retrieved, model=ce, suitability=fits)
+    assert [r["job_id"] for r in without] == [1, 2]       # pure semantics prefers the senior role
+    assert [r["job_id"] for r in with_fit] == [2, 1]      # suitability puts the attainable role first
+    assert with_fit[1]["suitability"]["fit"] == "stretch"
+
+
+def test_profile_without_cv_is_not_penalised_as_entry_level():
+    from app.components.matching.models.suitability import assess, candidate_profile
+    sparse = candidate_profile({"current_role": "", "target_role": "Data Analyst"})
+    assert sparse["years"] is None and sparse["level_rank"] is None and not sparse["has_cv"]
+    result = assess(_SENIOR_JOB, sparse)
+    assert result["suitability"] == 1.0 and result["reasons"] == []
+
+
+def test_untitled_level_is_unknown_unless_years_are_stated():
+    from app.components.matching.models.suitability import job_requirements
+    assert job_requirements({"title": "Data Analyst", "description_raw": "Work with dashboards."})["level_rank"] is None
+    assert job_requirements({"title": "Data Analyst", "description_raw": "5 years of experience required."})["level_rank"] == 3
+    assert job_requirements({"title": "Data Analyst", "seniority_level": "Mid-Level"})["level_rank"] is None
+
+
+def test_job_skills_named_anywhere_in_the_cv_count_as_candidate_skills():
+    profile = {
+        "skills": ["JavaScript", "GitHub"],
+        "cv": {"skills": ["MongoDB"],
+               "projects": "Built with a Next.js frontend; MERN stack (MongoDB, Express, React, Node.js). "
+                           "Elder Home Management System",
+               "text": "SOFT SKILLS Team work Leadership Communication skills"},
+    }
+    job = {"skills_extracted": ["Next.js", "Express.js", "Git", "Communication Skills", "Management",
+                                "TypeScript", "R", "Leadership"]}
+    from app.components.matching.services.pipeline import _cv_evidenced_skills
+
+    skills = _cv_evidenced_skills(profile, ["JavaScript", "GitHub", "MongoDB"], [job])
+    assert skills == ["JavaScript", "GitHub", "MongoDB", "Next.js", "Express.js", "Git", "Communication Skills", "Leadership"]
+
+
+def test_degree_requirement_accepts_students_and_the_lowest_listed_level():
+    from app.components.matching.models.suitability import assess, job_requirements
+
+    intern = {"title": "Internship - Software Engineer Full Stack", "education_level": "Bachelor's Degree / BSc",
+              "description_raw": "We want undergraduates or fresh graduates. Skills & Requirements: "
+                                 "Currently pursuing or completed a Diploma/Degree in IT."}
+    req = job_requirements(intern)
+    assert req["degree"] == "diploma" and req["accepts_in_progress"]
+    student = {"level_rank": 0, "years": 0, "degree": "bachelor", "studying": True, "has_cv": True, "skills": []}
+    fit = assess(intern, student)
+    assert not any("degree" in reason or "diploma" in reason for reason in fit["reasons"])
+
+    graduate_job = {"title": "Software Engineer", "description_raw": "Bachelor's degree in Computer Science required."}
+    assert job_requirements(graduate_job)["degree"] == "bachelor"
+    assert not job_requirements(graduate_job)["accepts_in_progress"]
+    assert any("yours is in progress" in r for r in assess(graduate_job, student)["reasons"])
+    assert job_requirements({"description_raw": "Master's degree preferred."})["degree"] == "master"
+
+
+def test_jobs_without_enough_information_are_never_a_strong_fit():
+    from app.components.matching.models.reranking import evidence_label
+    from app.components.matching.models.suitability import assess, job_requirements
+
+    # Stored years / degree / level left over without any description are not assumed.
+    bare = {"title": "React Developer", "description_raw": "", "experience_years_min": 5,
+            "education_level": "Master's Degree / MSc", "seniority_level": "Senior"}
+    req = job_requirements(bare)
+    assert req["min_years"] is None and req["degree"] is None and req["level_rank"] is None
+    candidate = {"level_rank": 1, "years": 1, "degree": "bachelor", "studying": True, "has_cv": True, "skills": []}
+    fit = assess(bare, candidate, (1, 1))
+    assert fit["evidence"] == "limited" and "without its description" in fit["evidence_warnings"][0]
+    assert evidence_label("strong", fit) == "unverified" and evidence_label("partial", fit) == "unverified"
+    assert evidence_label("stretch", fit) == "stretch"
+
+    # A described job with no extracted skills is also limited.
+    no_skills = {"title": "Software Engineer", "description_raw": "Build web apps with our team."}
+    assert assess(no_skills, candidate, None)["evidence"] == "limited"
+
+    # A described job with skills keeps its label.
+    full = {"title": "Software Engineer", "description_raw": "Build web apps in React."}
+    full_fit = assess(full, candidate, (3, 4))
+    assert full_fit["evidence"] == "sufficient" and full_fit["evidence_warnings"] == []
+    assert evidence_label("strong", full_fit) == "strong"
+
+
+def test_verified_jobs_are_listed_before_unverified_ones_in_score_order():
+    from app.components.matching.services.pipeline import _verified_first
+
+    def job(job_id, rank, evidence):
+        return {"job_id": job_id, "rank": rank, "final_score": 1 - rank / 10, "suitability": {"evidence": evidence}}
+
+    ranked = [job(1, 1, "limited"), job(2, 2, "sufficient"), job(3, 3, "limited"), job(4, 4, "sufficient")]
+    out = _verified_first(ranked)
+    assert [r["job_id"] for r in out] == [2, 4, 1, 3]                  # each group keeps its order
+    assert [r["rank"] for r in out] == [1, 2, 3, 4]
+    assert [r["score_rank"] for r in out] == [2, 4, 1, 3]
+    assert [r["final_score"] for r in out] == [0.8, 0.6, 0.9, 0.7]    # scores untouched
+
+
+def test_a_qualification_not_yet_completed_is_not_listed_as_a_match():
+    from app.components.matching.models.reranking import evidence_label
+    from app.components.matching.models.suitability import assess
+
+    student = {"level_rank": 1, "years": 0, "degree": "bachelor", "studying": True, "has_cv": True, "skills": []}
+    graduate_only = {"title": "Associate Software Engineer",
+                     "description_raw": "Bachelor's degree in Computer Science. Build web apps."}
+    fit = assess(graduate_only, student, (3, 4))
+    assert fit["qualification_met"] is False
+    assert evidence_label("strong", fit) == "stretch"            # not shown as a match
+
+    students_welcome = {"title": "Associate Software Engineer",
+                        "description_raw": "Currently pursuing or completed a Bachelor's degree in IT."}
+    fit = assess(students_welcome, student, (3, 4))
+    assert fit["qualification_met"] is True and evidence_label("strong", fit) == "strong"
+
+    no_cv = {**student, "has_cv": False}
+    assert assess(graduate_only, no_cv, (3, 4))["qualification_met"] is True   # nothing to compare against

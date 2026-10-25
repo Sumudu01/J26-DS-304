@@ -32,6 +32,9 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   const [cvSuccessMsg, setCvSuccessMsg] = useState('')
   const [cvErrorMsg, setCvErrorMsg] = useState('')
   const [savedCv, setSavedCv] = useState(null)
+  // 'loading' | 'ready' | 'error': a slow or failed request must not look like a missing CV
+  const [savedCvStatus, setSavedCvStatus] = useState('loading')
+  const [savedCvReload, setSavedCvReload] = useState(0)
 
   // API response states
   const [demandData] = useState([])
@@ -51,12 +54,32 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   const [careerData, setCareerData] = useState(null)
   const [matchedJobs, setMatchedJobs] = useState([])
   const [matchingTotal, setMatchingTotal] = useState(0)
+  const [matchingRecommended, setMatchingRecommended] = useState(0)
+  // recommended jobs whose posting is too incomplete to verify the fit
+  const [matchingUnverified, setMatchingUnverified] = useState(0)
+  const [matchingCandidateLevel, setMatchingCandidateLevel] = useState(null)
   const [matchingPage, setMatchingPage] = useState(1)
   const [matchingTotalPages, setMatchingTotalPages] = useState(1)
   const [matchingSource, setMatchingSource] = useState('')
   const [matchingError, setMatchingError] = useState('')
   // true while the backend 503s with warming=true (model still loading at startup)
   const [matchingWarmingUp, setMatchingWarmingUp] = useState(false)
+  // job cards whose AI alignment reasoning the user has opened
+  const [openReasoningIds, setOpenReasoningIds] = useState(new Set())
+  const toggleReasoning = (jobKey) => setOpenReasoningIds((previous) => {
+    const next = new Set(previous)
+    if (next.has(jobKey)) next.delete(jobKey)
+    else next.add(jobKey)
+    return next
+  })
+  // job cards showing all of their skills instead of the first 8
+  const [expandedSkillIds, setExpandedSkillIds] = useState(new Set())
+  const toggleSkills = (jobKey) => setExpandedSkillIds((previous) => {
+    const next = new Set(previous)
+    if (next.has(jobKey)) next.delete(jobKey)
+    else next.add(jobKey)
+    return next
+  })
 
   // UI states
   const [loading, setLoading] = useState(false)
@@ -107,19 +130,39 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   }, [user.skills, user.target_role])
 
   useEffect(() => {
-    const token = localStorage.getItem('emploeralk_token')
-    fetch(`${API_URL}/profile/cv`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {}
-    })
-      .then(async (res) => {
-        if (res.status === 401) { handle401(); return null }
-        if (res.status === 404) return null
-        if (!res.ok) throw new Error('Could not load saved CV details.')
-        return res.json()
-      })
-      .then(setSavedCv)
-      .catch(() => setSavedCv(null))
-  }, [user.email])
+    // The saved CV lives on the server until the user removes it.  Only a 404
+    // means "no CV"; network or server errors are retried and then reported,
+    // so a slow first request after login never looks like a lost CV.
+    let cancelled = false
+    const retryDelaysMs = [5000, 15000]
+    const load = async (attempt) => {
+      const token = localStorage.getItem('emploeralk_token')
+      try {
+        const res = await fetch(`${API_URL}/profile/cv`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        })
+        if (cancelled) return
+        if (res.status === 401) { handle401(); return }
+        if (res.status === 404) { setSavedCv(null); setSavedCvStatus('ready'); return }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = await res.json()
+        if (cancelled) return
+        setSavedCv(data)
+        setSavedCvStatus('ready')
+      } catch (error) {
+        if (cancelled) return
+        if (attempt < retryDelaysMs.length) {
+          setTimeout(() => { if (!cancelled) load(attempt + 1) }, retryDelaysMs[attempt])
+        } else {
+          console.error('Could not load saved CV details', error)
+          setSavedCvStatus('error')
+        }
+      }
+    }
+    setSavedCvStatus('loading')
+    load(0)
+    return () => { cancelled = true }
+  }, [user.email, savedCvReload])
 
   useEffect(() => {
     const handleResize = () => {
@@ -267,6 +310,10 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
       setMatchedJobs(data.items || [])
       // total_available = full FAISS index size (used for pagination math)
       setMatchingTotal(data.total_available ?? data.total ?? data.total_matched ?? 0)
+      // total_recommended = jobs that fit this user's role, skills, experience and qualifications
+      setMatchingRecommended(data.total_recommended ?? data.total_ranked ?? 0)
+      setMatchingUnverified(data.total_unverified ?? 0)
+      setMatchingCandidateLevel(data.candidate_level ?? null)
       // Use server-computed total_pages when available
       setMatchingTotalPages(data.total_pages ?? Math.ceil((data.total_available ?? 1) / 12) ?? 1)
       setMatchingPage(page)
@@ -280,6 +327,8 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
         console.error('Error loading matched jobs', e)
         setMatchedJobs([])
         setMatchingTotal(0)
+        setMatchingRecommended(0)
+        setMatchingUnverified(0)
         setMatchingError(e.message || 'Could not load matching jobs. Check that the backend is running and try again.')
       }
     } finally {
@@ -564,6 +613,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
         downloadUrl: data.download_url
       }
       setSavedCv({ ...data, ...persistedCv })
+      setSavedCvStatus('ready')
       setCvSuccessMsg(`Successfully parsed ${data.filename}! Added advanced skills.`)
       setCvFile(null)
       document.getElementById('cv-file-input').value = ''
@@ -589,6 +639,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
           throw new Error(data.error || data.detail || 'Could not remove the saved CV.')
         }
         setSavedCv(null)
+        setSavedCvStatus('ready')
         setCvSuccessMsg('Saved CV details removed from the server.')
         setCvErrorMsg('')
       })
@@ -738,15 +789,9 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                 {activeTab === 'profile' && 'My Profile'}
               </h1>
               <p className="hidden sm:block text-xs text-gray-500 mt-0.5">
-<<<<<<< HEAD
                 {activeTab === 'profile'
                   ? 'Manage your skills, target role, and upload your CV'
-                  : 'Diagnose skills, review roadmaps, and match vacancies'}
-=======
-              {activeTab === 'profile'
-                ? 'Manage your skills, target role, and upload your CV'
                 : 'Explore job-market trends, in-demand skills, and relevant vacancies'}
->>>>>>> 2bb28ee60332b4cf74f61a35e20a8aed89379cd4
               </p>
             </div>
           </div>
@@ -1077,7 +1122,6 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
               </div>
 
               {demandSubView === 'listings' && (
-<<<<<<< HEAD
                 <>
                   {/* ── LIVE JOB LISTINGS FROM AGENTIC PIPELINE ── */}
                   <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
@@ -1095,150 +1139,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                               Real-Time
                             </span>
                           </h2>
-                          <p className="text-xs text-gray-500 mt-0.5 leading-relaxed">
-                            Personalized for <span className="font-semibold text-brand">{user.target_role || 'your target role'}</span> — sourced from LinkedIn &amp; TopJobs via AI pipeline
-                          </p>
                         </div>
-=======
-              <>
-              {/* ── LIVE JOB LISTINGS FROM AGENTIC PIPELINE ── */}
-              <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
-                {/* Section header */}
-                <div className="px-4 sm:px-6 py-4 bg-gradient-to-r from-brand/5 to-indigo-50/60 border-b border-gray-100 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-                  <div className="flex items-start sm:items-center space-x-3 min-w-0">
-                    <div className="p-2 bg-brand/10 rounded-lg shrink-0">
-                      <Briefcase className="h-4 w-4 text-brand" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="text-base font-bold text-gray-900 flex flex-wrap items-center gap-2">
-                        Live Job Listings
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-700 rounded-full animate-pulse">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 inline-block"></span>
-                          Real-Time
-                        </span>
-                      </h2>
-                    </div>
-                  </div>
-
-                  {/* Controls row */}
-                  <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto">
-                    {/* Source filter */}
-                    <select
-                      value={liveJobsSource}
-                      onChange={(e) => { setLiveJobsSource(e.target.value); fetchLiveJobs(1, e.target.value) }}
-                      className="flex-1 sm:flex-none min-w-0 text-xs border border-gray-200 rounded-lg px-2.5 py-1.5 bg-white text-gray-600 focus:ring-2 focus:ring-brand/20 outline-none"
-                    >
-                      <option value="">All Sources</option>
-                      <option value="LinkedIn">LinkedIn</option>
-                      <option value="TopJobs">TopJobs</option>
-                    </select>
-
-                    {/* Refresh button */}
-                    <button
-                      onClick={() => fetchLiveJobs(1, liveJobsSource)}
-                      disabled={liveJobsLoading}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-brand border border-brand/20 bg-brand/5 rounded-lg hover:bg-brand/10 transition-all disabled:opacity-50"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${liveJobsLoading ? 'animate-spin' : ''}`} />
-                      Refresh
-                    </button>
-
-                    {/* Pipeline trigger button */}
-                    <button
-                      onClick={triggerPipeline}
-                      disabled={pipelineTriggerLoading || pipelineStatus === 'triggered'}
-                      title="Run full 4-agent pipeline to collect & process fresh job data"
-                      className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                        pipelineStatus === 'triggered'
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-brand text-white hover:bg-brand-dark shadow-sm'
-                      } disabled:opacity-60`}
-                    >
-                      <Zap className="h-3.5 w-3.5 shrink-0" />
-                      {pipelineStatus === 'triggered' ? 'Running…' : <><span className="sm:hidden">Pipeline</span><span className="hidden sm:inline">Run AI Pipeline</span></>}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Pipeline status banner */}
-                {pipelineStatus === 'triggered' && (
-                  <div className="mx-4 sm:mx-6 mt-4 px-3 sm:px-4 py-3 bg-blue-50 border border-blue-100 rounded-lg flex items-start gap-3 text-xs text-blue-700">
-                    <RefreshCw className="h-4 w-4 shrink-0 mt-0.5 animate-spin" />
-                    <div>
-                      <p className="font-bold">Autonomous Pipeline Running</p>
-                      <p className="text-blue-600 mt-0.5">Data Collection Agent → NLP Extraction Agent → Skill Processing Agent are operating in background. New listings will appear within ~30 seconds.</p>
-                    </div>
-                  </div>
-                )}
-                {pipelineStatus === 'error' && (
-                  <div className="mx-4 sm:mx-6 mt-4 px-3 sm:px-4 py-3 bg-red-50 border border-red-100 rounded-lg flex items-center gap-2 text-xs text-red-600">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    Pipeline trigger failed. Please ensure the backend is running and try again.
-                  </div>
-                )}
-
-                {/* Body */}
-                <div className="p-4 sm:p-6">
-                  {liveJobsLoading && liveJobs.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-16 text-gray-400 space-y-3">
-                      <RefreshCw className="h-8 w-8 animate-spin text-brand/40" />
-                      <p className="text-sm font-medium">Fetching live job listings…</p>
-                    </div>
-                  ) : liveJobsError ? (
-                    <div className="flex flex-col items-center justify-center py-12 text-center space-y-4">
-                      <div className="p-3 bg-amber-50 rounded-full">
-                        <AlertTriangle className="h-6 w-6 text-amber-500" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-semibold text-gray-700">No live listings yet</p>
-                        <p className="text-xs text-gray-400 mt-1">{liveJobsError}</p>
-                      </div>
-                      <button
-                        onClick={triggerPipeline}
-                        className="flex items-center gap-2 px-4 py-2 bg-brand text-white text-sm font-semibold rounded-lg hover:bg-brand-dark transition-all shadow-sm"
-                      >
-                        <Zap className="h-4 w-4" />
-                        Start Data Collection Pipeline
-                      </button>
-                    </div>
-                  ) : liveJobs.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-12 text-center space-y-4">
-                      <div className="p-3 bg-gray-50 rounded-full">
-                        <Briefcase className="h-6 w-6 text-gray-300" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-semibold text-gray-700">
-                          {hasSearched && searchQuery.trim()
-                            ? `No listings match “${searchQuery.trim()}”`
-                            : 'No job listings collected yet'}
-                        </p>
-                        <p className="text-xs text-gray-400 mt-1">
-                          {hasSearched && searchQuery.trim()
-                            ? 'Try another job title or skill keyword, or clear search to return to recommended roles.'
-                            : 'Trigger the AI pipeline to collect live job posts from LinkedIn & TopJobs for your target role.'}
-                        </p>
-                      </div>
-                      {!(hasSearched && searchQuery.trim()) && (
-                      <button
-                        onClick={triggerPipeline}
-                        disabled={pipelineTriggerLoading}
-                        className="flex items-center gap-2 px-4 py-2 bg-brand text-white text-sm font-semibold rounded-lg hover:bg-brand-dark transition-all shadow-sm disabled:opacity-60"
-                      >
-                        <Zap className="h-4 w-4" />
-                        {pipelineTriggerLoading ? 'Starting…' : 'Run AI Pipeline Now'}
-                      </button>
-                      )}
-                    </div>
-                  ) : (
-                    <>
-                      {/* Stats row */}
-                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-4">
-                        <p className="text-xs text-gray-500 break-words">
-                          <span className="font-bold text-gray-800">{liveJobsTotal}</span> matching positions found
-                          {liveJobsSource && <span className="ml-1 text-gray-400">from {liveJobsSource}</span>}
-                        </p>
-                        <span className="text-[10px] text-gray-400 shrink-0">Ranked by skill match</span>
->>>>>>> 2bb28ee60332b4cf74f61a35e20a8aed89379cd4
                       </div>
 
                       {/* Controls row */}
@@ -1354,10 +1255,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                           {/* Stats row */}
                           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-4">
                             <p className="text-xs text-gray-500 break-words">
-                              <span className="font-bold text-gray-800">{liveJobsTotal}</span> matching positions found for{' '}
-                              <span className="font-semibold text-brand">
-                                {hasSearched && searchQuery.trim() ? `"${searchQuery.trim()}"` : user.target_role}
-                              </span>
+                          <span className="font-bold text-gray-800">{liveJobsTotal}</span> matching positions found
                               {liveJobsSource && <span className="ml-1 text-gray-400">from {liveJobsSource}</span>}
                             </p>
                             <span className="text-[10px] text-gray-400 shrink-0">Ranked by skill match</span>
@@ -1412,6 +1310,37 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                                       {job.description_snippet}
                                     </p>
                                   )}
+                              {job.description_text && (
+                                <details className="mt-2 text-xs text-gray-600">
+                                  <summary className="cursor-pointer font-semibold text-brand hover:text-brand-dark">
+                                    Read full description
+                                  </summary>
+                                  <p className="mt-2 whitespace-pre-line leading-relaxed">
+                                    {job.description_text}
+                                  </p>
+                                </details>
+                              )}
+                              {job.description_image_urls?.length > 0 && (
+                                <div className="mt-3 space-y-2">
+                                  {job.description_image_urls.map((imageUrl, imageIndex) => (
+                                    <a
+                                      key={`${job.job_id}-advert-${imageIndex}`}
+                                      href={imageUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="block"
+                                    >
+                                      <img
+                                        src={imageUrl}
+                                        alt={`${job.title} job advertisement`}
+                                        loading="lazy"
+                                        className="max-h-80 w-full rounded-lg border border-gray-100 bg-gray-50 object-contain object-left"
+                                        onError={(event) => { event.currentTarget.hidden = true }}
+                                      />
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
 
                                   {/* Skill overlap badges */}
                                   {job.skill_overlap && job.skill_overlap.length > 0 && (
@@ -1452,88 +1381,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                                   </div>
                                 </div>
                               </div>
-<<<<<<< HEAD
                             ))}
-=======
-
-                              {/* Description snippet */}
-                              {job.description_snippet && (
-                                <p className="mt-2 text-xs text-gray-500 leading-relaxed line-clamp-2">
-                                  {job.description_snippet}
-                                </p>
-                              )}
-                              {job.description_text && (
-                                <details className="mt-2 text-xs text-gray-600">
-                                  <summary className="cursor-pointer font-semibold text-brand hover:text-brand-dark">
-                                    Read full description
-                                  </summary>
-                                  <p className="mt-2 whitespace-pre-line leading-relaxed">
-                                    {job.description_text}
-                                  </p>
-                                </details>
-                              )}
-                              {job.description_image_urls?.length > 0 && (
-                                <div className="mt-3 space-y-2">
-                                  {job.description_image_urls.map((imageUrl, imageIndex) => (
-                                    <a
-                                      key={`${job.job_id}-advert-${imageIndex}`}
-                                      href={imageUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="block"
-                                    >
-                                      <img
-                                        src={imageUrl}
-                                        alt={`${job.title} job advertisement`}
-                                        loading="lazy"
-                                        className="max-h-80 w-full rounded-lg border border-gray-100 bg-gray-50 object-contain object-left"
-                                        onError={(event) => { event.currentTarget.hidden = true }}
-                                      />
-                                    </a>
-                                  ))}
-                                </div>
-                              )}
-
-                              {/* Skill overlap badges */}
-                              {job.skill_overlap && job.skill_overlap.length > 0 && (
-                                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                                  {job.skill_overlap.slice(0, 6).map((sk, si) => (
-                                    <span key={si} className="px-2 py-0.5 bg-brand/8 text-brand text-[10px] font-semibold rounded-full border border-brand/15">
-                                      ✓ {sk}
-                                    </span>
-                                  ))}
-                                  {job.skill_overlap.length > 6 && (
-                                    <span className="text-[10px] text-gray-400">+{job.skill_overlap.length - 6} more</span>
-                                  )}
-                                </div>
-                              )}
-
-                              {/* Footer row */}
-                              <div className="mt-3 flex items-center justify-between flex-wrap gap-2">
-                                <div className="flex items-center gap-2">
-                                  {/* Source badge */}
-                                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                    job.source === 'LinkedIn'
-                                      ? 'bg-blue-100 text-blue-700'
-                                      : 'bg-orange-100 text-orange-700'
-                                  }`}>
-                                    {job.source}
-                                  </span>
-                                  {job.posted_date_text && (
-                                    <span className="text-[10px] text-gray-400">{job.posted_date_text}</span>
-                                  )}
-                                </div>
-                                <a
-                                  href={job.job_link}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="flex items-center gap-1 text-xs font-semibold text-brand hover:text-brand-dark transition-colors"
-                                >
-                                  View Job <ExternalLink className="h-3 w-3" />
-                                </a>
-                              </div>
-                            </div>
->>>>>>> 2bb28ee60332b4cf74f61a35e20a8aed89379cd4
                           </div>
 
                           {/* Pagination */}
@@ -2176,8 +2024,9 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                     <h2 className="text-2xl font-black tracking-tight sm:text-3xl">Find roles that fit your real skills.</h2>
                     <p className="mt-2 max-w-xl text-sm leading-relaxed text-blue-100">We compare your profile with collected job postings and surface the skills that give you the strongest starting point.</p>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:min-w-[250px]">
+                  <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:min-w-[380px]">
                     <div className="rounded-xl border border-white/15 bg-white/10 p-3 backdrop-blur-sm"><p className="text-[10px] font-semibold uppercase text-blue-200">Indexed jobs</p><p className="mt-1 text-2xl font-black">{matchingTotal}</p></div>
+                    <div className="rounded-xl border border-cyan-200/40 bg-cyan-300/15 p-3 backdrop-blur-sm" title="Jobs that stand out for your role, skills, experience and qualifications"><p className="text-[10px] font-semibold uppercase text-cyan-100">Recommended for you</p><p className="mt-1 text-2xl font-black">{matchingRecommended}</p></div>
                     <div className="rounded-xl border border-white/15 bg-white/10 p-3 backdrop-blur-sm"><p className="text-[10px] font-semibold uppercase text-blue-200">Your skills</p><p className="mt-1 text-2xl font-black">{Array.isArray(user.skills) ? user.skills.length : 0}</p></div>
                   </div>
                 </div>
@@ -2210,26 +2059,26 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                 <div className="rounded-xl border border-dashed border-gray-300 bg-white px-6 py-16 text-center shadow-sm"><Briefcase className="mx-auto h-9 w-9 text-gray-300" /><p className="mt-3 text-sm font-bold text-gray-700">No matching roles yet</p><p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-gray-400">Try a broader search, update your skills in My Profile, or run the job collection pipeline from Market Forecasts.</p></div>
               ) : (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between px-1 text-xs text-gray-500"><span><strong className="text-gray-800">{matchingTotal}</strong> jobs ranked by relevance to your profile</span><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage, matchingSource)} disabled={isSearchingJobs} className="flex items-center gap-1 font-semibold text-brand hover:text-brand-dark disabled:opacity-50"><RefreshCw className={`h-3.5 w-3.5 ${isSearchingJobs ? 'animate-spin' : ''}`} /> Refresh</button></div>
+                  <div className="flex items-center justify-between px-1 text-xs text-gray-500"><span><strong className="text-gray-800">{matchingRecommended}</strong> of {matchingTotal} indexed jobs recommended for your role, skills, experience and qualifications{matchingUnverified > 0 && <span className="block text-[11px] text-amber-700">{matchingUnverified} of the recommended jobs have incomplete job details, so their fit could not be verified</span>}{matchingCandidateLevel && <span className="block text-[11px] text-gray-400">{matchingCandidateLevel.has_cv ? `Assessed level: ${matchingCandidateLevel.career_level || 'not stated'} · ${matchingCandidateLevel.experience_years} yrs experience${matchingCandidateLevel.studying ? ' · degree in progress' : ''}` : `Upload your CV so experience and qualification requirements can be checked${matchingCandidateLevel.career_level ? ` (current level: ${matchingCandidateLevel.career_level})` : ''}`}</span>}</span><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage, matchingSource)} disabled={isSearchingJobs} className="flex items-center gap-1 font-semibold text-brand hover:text-brand-dark disabled:opacity-50"><RefreshCw className={`h-3.5 w-3.5 ${isSearchingJobs ? 'animate-spin' : ''}`} /> Refresh</button></div>
                   {matchedJobs.map((job) => {
-                    const skills = Array.isArray(user.skills) ? user.skills : []
-                    const matchScore = skills.length ? Math.min(100, Math.round((job.skill_match_count / skills.length) * 100)) : 0
-                    const overlap = (job.skill_overlap || []).map(String).map((skill) => skill.toLowerCase())
+                    const overlap =(job.skill_overlap || []).map(String).map((skill) => skill.toLowerCase())
+                    // The job's stated skills (the list "You match X of Y" counts), matched ones first.
+                    const isMatched = (skill) => overlap.includes(String(skill).toLowerCase())
+                    const cardSkills = (Array.isArray(job.skills_stated) ? job.skills_stated : (job.skills_extracted || []))
+                      .slice().sort((a, b) => Number(isMatched(b)) - Number(isMatched(a)))
+                    const jobKey = job.id || job.job_id
+                    const skillsExpanded = expandedSkillIds.has(jobKey)
+                    const visibleSkills = skillsExpanded ? cardSkills : cardSkills.slice(0, 8)
                     return (
                       <article key={job.id || job.job_id} className="group rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition-all hover:border-brand/30 hover:shadow-md sm:p-5">
                         <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-<<<<<<< HEAD
-                          <div className="flex min-w-0 flex-1 gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand/15 to-cyan-100 text-base font-black text-brand">{(job.company || 'C').charAt(0).toUpperCase()}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-bold leading-tight text-gray-900 group-hover:text-brand">{job.title}</h3><p className="mt-1 text-xs font-semibold text-gray-600">{job.company}</p></div><span className="rounded-full bg-gray-100 px-2 py-1 text-[10px] font-bold text-gray-500">{job.source}</span></div><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-gray-500"><span className="flex items-center gap-1"><MapPin className="h-3 w-3" />{job.location}</span>{job.seniority_level && <span>{job.seniority_level}</span>}<span className="flex items-center gap-1"><Clock3 className="h-3 w-3" />{job.posted_date_text || 'Recently posted'}</span></div>{job.description_snippet && <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-gray-500">{job.description_snippet}</p>}<div className="mt-3 flex flex-wrap gap-1.5">{(job.skills_extracted || []).slice(0, 8).map((skill, index) => <span key={`${skill}-${index}`} className={`rounded-md border px-2 py-1 text-[10px] font-semibold ${overlap.includes(String(skill).toLowerCase()) ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-gray-200 bg-gray-50 text-gray-500'}`}>{overlap.includes(String(skill).toLowerCase()) ? '✓ ' : ''}{skill}</span>)}</div>{job.llm_reasoning && <div className="mt-3 rounded-lg border border-cyan-100 bg-cyan-50 p-3 text-[11px] text-cyan-950"><p className="font-bold">AI alignment reasoning: {String(job.llm_reasoning.recommendation || 'review')}</p>{job.llm_reasoning.fit_summary && <p className="mt-1 leading-relaxed">{job.llm_reasoning.fit_summary}</p>}{Array.isArray(job.llm_reasoning.skill_gaps) && job.llm_reasoning.skill_gaps.length > 0 && <p className="mt-1"><span className="font-semibold">Skill gaps:</span> {job.llm_reasoning.skill_gaps.join(', ')}</p>}</div>}</div></div>
-=======
-                          <div className="flex min-w-0 flex-1 gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand/15 to-cyan-100 text-base font-black text-brand">{(job.company || 'C').charAt(0).toUpperCase()}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-bold leading-tight text-gray-900 group-hover:text-brand">{job.title}</h3><p className="mt-1 text-xs font-semibold text-gray-600">{job.company}</p></div><span className="rounded-full bg-gray-100 px-2 py-1 text-[10px] font-bold text-gray-500">{job.source}</span></div><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-gray-500"><span className="flex items-center gap-1"><MapPin className="h-3 w-3" />{job.location}</span>{job.seniority_level && <span>{job.seniority_level}</span>}<span className="flex items-center gap-1"><Clock3 className="h-3 w-3" />{job.posted_date_text || 'Recently posted'}</span></div>{job.description_snippet && <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-gray-500">{job.description_snippet}</p>}{job.description_text && <details className="mt-2 text-xs text-gray-600"><summary className="cursor-pointer font-semibold text-brand hover:text-brand-dark">Read full description</summary><p className="mt-2 whitespace-pre-line leading-relaxed">{job.description_text}</p></details>}{job.description_image_urls?.length > 0 && <div className="mt-3 space-y-2">{job.description_image_urls.map((imageUrl, imageIndex) => <a key={`${job.job_id}-advert-${imageIndex}`} href={imageUrl} target="_blank" rel="noopener noreferrer" className="block"><img src={imageUrl} alt={`${job.title} job advertisement`} loading="lazy" className="max-h-80 w-full rounded-lg border border-gray-100 bg-gray-50 object-contain object-left" onError={(event) => { event.currentTarget.hidden = true }} /></a>)}</div>}<div className="mt-3 flex flex-wrap gap-1.5">{(job.skills_extracted || []).slice(0, 8).map((skill, index) => <span key={`${skill}-${index}`} className={`rounded-md border px-2 py-1 text-[10px] font-semibold ${overlap.includes(String(skill).toLowerCase()) ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-gray-200 bg-gray-50 text-gray-500'}`}>{overlap.includes(String(skill).toLowerCase()) ? '✓ ' : ''}{skill}</span>)}</div></div></div>
->>>>>>> 2bb28ee60332b4cf74f61a35e20a8aed89379cd4
-                          <div className="flex shrink-0 items-center justify-between gap-4 border-t border-gray-100 pt-3 lg:w-32 lg:flex-col lg:items-center lg:border-l lg:border-t-0 lg:pl-5 lg:pt-0"><div className="text-center"><p className={`text-2xl font-black ${matchScore >= 70 ? 'text-emerald-600' : matchScore >= 40 ? 'text-amber-600' : 'text-gray-500'}`}>{matchScore}%</p><p className="text-[9px] font-bold uppercase tracking-wider text-gray-400">Skill fit</p><p className="mt-1 text-[10px] text-gray-400">{job.skill_match_count} shared skill{job.skill_match_count === 1 ? '' : 's'}</p></div>{job.job_link ? <a href={job.job_link} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded-lg bg-brand px-3 py-2 text-xs font-semibold text-white shadow-sm transition-all hover:bg-brand-dark">View role <ExternalLink className="h-3 w-3" /></a> : <span className="text-[10px] text-gray-400">Link unavailable</span>}</div>
+                          <div className="flex min-w-0 flex-1 gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand/15 to-cyan-100 text-base font-black text-brand">{(job.company || 'C').charAt(0).toUpperCase()}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-bold leading-tight text-gray-900 group-hover:text-brand">{job.title}</h3><p className="mt-1 text-xs font-semibold text-gray-600">{job.company}</p></div><span className="rounded-full bg-gray-100 px-2 py-1 text-[10px] font-bold text-gray-500">{job.source}</span></div><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-gray-500"><span className="flex items-center gap-1"><MapPin className="h-3 w-3" />{job.location}</span>{job.seniority_level && <span>{job.seniority_level}</span>}<span className="flex items-center gap-1"><Clock3 className="h-3 w-3" />{job.posted_date_text || 'Recently posted'}</span></div>{job.description_snippet && <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-gray-500">{job.description_snippet}</p>}{job.description_text && <details className="mt-2 text-xs text-gray-600"><summary className="cursor-pointer font-semibold text-brand hover:text-brand-dark">Read full description</summary><p className="mt-2 whitespace-pre-line leading-relaxed">{job.description_text}</p></details>}{job.description_image_urls?.length > 0 && <div className="mt-3 space-y-2">{job.description_image_urls.map((imageUrl, imageIndex) => <a key={`${job.job_id}-advert-${imageIndex}`} href={imageUrl} target="_blank" rel="noopener noreferrer" className="block"><img src={imageUrl} alt={`${job.title} job advertisement`} loading="lazy" className="max-h-80 w-full rounded-lg border border-gray-100 bg-gray-50 object-contain object-left" onError={(event) => { event.currentTarget.hidden = true }} /></a>)}</div>}<div className="mt-3 flex flex-wrap gap-1.5">{visibleSkills.map((skill, index) => <span key={`${skill}-${index}`} className={`rounded-md border px-2 py-1 text-[10px] font-semibold ${isMatched(skill) ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-gray-200 bg-gray-50 text-gray-500'}`}>{isMatched(skill) ? '✓ ' : ''}{skill}</span>)}{cardSkills.length > 8 && <button type="button" onClick={() => toggleSkills(jobKey)} aria-expanded={skillsExpanded} className="rounded-md border border-brand/30 bg-white px-2 py-1 text-[10px] font-semibold text-brand hover:bg-brand/5">{skillsExpanded ? 'Show less' : `+${cardSkills.length - 8} more`}</button>}</div>{job.evidence === 'limited' && <div role="note" className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"><p className="font-bold">⚠ Not enough job information to confirm your fit</p><ul className="mt-1 list-disc space-y-0.5 pl-4">{(job.evidence_warnings || []).map((warning, warningIndex) => <li key={warningIndex}>{warning}</li>)}</ul><p className="mt-1">Check the original posting before applying.</p></div>}{job.fit && <div className={`mt-3 rounded-lg border p-2.5 text-[11px] ${job.fit === 'strong' ? 'border-emerald-100 bg-emerald-50 text-emerald-800' : job.fit === 'partial' ? 'border-amber-100 bg-amber-50 text-amber-800' : job.fit === 'unverified' ? 'border-gray-200 bg-gray-50 text-gray-700' : 'border-rose-100 bg-rose-50 text-rose-800'}`}><p className="font-bold">{job.fit === 'strong' ? 'Strong fit for your level' : job.fit === 'partial' ? 'Partial fit — some requirements to grow into' : job.fit === 'unverified' ? 'Fit not verified — job details incomplete' : 'Stretch role — above your current level'}{job.job_level && <span className="ml-1 font-semibold opacity-75">· {job.job_level}{job.required_years ? `, ${job.required_years}+ yrs` : ''}</span>}</p>{Array.isArray(job.fit_reasons) && job.fit_reasons.length > 0 && <ul className="mt-1 list-disc space-y-0.5 pl-4">{job.fit_reasons.map((reason, reasonIndex) => <li key={reasonIndex}>{reason}</li>)}</ul>}</div>}{job.llm_reasoning && <button type="button" onClick={() => toggleReasoning(job.id || job.job_id)} aria-expanded={openReasoningIds.has(job.id || job.job_id)} className="mt-3 inline-flex items-center gap-1 rounded-lg border border-cyan-200 bg-white px-3 py-1.5 text-[11px] font-bold text-cyan-800 transition-colors hover:bg-cyan-50">{openReasoningIds.has(job.id || job.job_id) ? 'Hide AI reasoning' : 'View AI reasoning'}</button>}{job.llm_reasoning && openReasoningIds.has(job.id || job.job_id) && <div className="mt-2 rounded-lg border border-cyan-100 bg-cyan-50 p-3 text-[11px] text-cyan-950"><p className="font-bold">AI alignment reasoning: {String(job.llm_reasoning.recommendation || 'review')}</p>{job.llm_reasoning.fit_summary && <p className="mt-1 leading-relaxed">{job.llm_reasoning.fit_summary}</p>}{Array.isArray(job.llm_reasoning.skill_gaps) && job.llm_reasoning.skill_gaps.length > 0 && <p className="mt-1"><span className="font-semibold">Skill gaps:</span> {job.llm_reasoning.skill_gaps.join(', ')}</p>}</div>}</div></div>
+                          <div className="flex shrink-0 items-center justify-between gap-4 border-t border-gray-100 pt-3 lg:w-32 lg:flex-col lg:items-center lg:border-l lg:border-t-0 lg:pl-5 lg:pt-0">{job.job_link ? <a href={job.job_link} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded-lg bg-brand px-3 py-2 text-xs font-semibold text-white shadow-sm transition-all hover:bg-brand-dark">View role <ExternalLink className="h-3 w-3" /></a> : <span className="text-[10px] text-gray-400">Link unavailable</span>}</div>
                         </div>
                       </article>
                     )
                   })}
-                  {matchingTotalPages > 1 && <div className="flex items-center justify-center gap-3 pt-2"><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage - 1, matchingSource)} disabled={matchingPage <= 1 || isSearchingJobs} className="rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40">Previous</button><span className="text-xs text-gray-500">Page {matchingPage} of {matchingTotalPages}</span><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage + 1, matchingSource)} disabled={matchingPage >= matchingTotalPages || isSearchingJobs} className="rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40">Next</button></div>}
-                </div>
+                  {matchingTotalPages > 1 &&<div className="flex items-center justify-center gap-3 pt-2"><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage - 1, matchingSource)} disabled={matchingPage <= 1 || isSearchingJobs} className="rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40">Previous</button><span className="text-xs text-gray-500">Page {matchingPage} of {matchingTotalPages}</span><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage + 1, matchingSource)} disabled={matchingPage >= matchingTotalPages || isSearchingJobs} className="rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40">Next</button></div>}                </div>
               )}
             </div>
           )}
@@ -2284,6 +2133,19 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                       {cvErrorMsg && (
                         <div className="p-3 bg-red-50 border border-red-200 text-red-800 text-xs rounded text-center">
                           {cvErrorMsg}
+                        </div>
+                      )}
+                      {savedCvStatus === 'loading' && !savedCv && (
+                        <div className="flex items-center gap-2 p-3 bg-gray-50 border border-gray-200 text-gray-600 text-xs rounded">
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" /> Loading your saved CV…
+                        </div>
+                      )}
+                      {savedCvStatus === 'error' && !savedCv && (
+                        <div className="flex items-center justify-between gap-3 p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded">
+                          <span>Couldn't load your saved CV right now. It has not been removed.</span>
+                          <button type="button" onClick={() => setSavedCvReload((n) => n + 1)} className="shrink-0 font-semibold underline hover:no-underline">
+                            Retry
+                          </button>
                         </div>
                       )}
                       {savedCv && (

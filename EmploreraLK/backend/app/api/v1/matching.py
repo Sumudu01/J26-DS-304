@@ -9,7 +9,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
-from app.components.matching.models.embeddings import _job_skills, load_embedding_model, match_skills_semantically
+from app.components.matching.models.embeddings import (
+	_job_skills,
+	_stated_job_skills,
+	load_embedding_model,
+	match_skills_semantically,
+)
 from app.components.matching.services.pipeline import recommend_jobs_from_db
 from app.models.user import User
 
@@ -49,7 +54,7 @@ def warm_embedding_model() -> None:
                         )
                     else:
                         logger.warning(
-                            "No processed jobs found - FAISS index is empty. "
+                            "No collected, extracted or processed jobs found - FAISS index is empty. "
                             "Matching endpoint will return empty results."
                         )
                 finally:
@@ -107,14 +112,27 @@ def _job_response(result: Dict[str, Any], skill_matches: List[Dict[str, Any]]) -
 		"source": job.source,
 		"description_snippet": (job.description_raw or "")[:300],
 		"skills_extracted": skills,
+		# Skills the posting states (no implied ones): the list "You match X of Y skills" counts.
+		"skills_stated": list({s.casefold(): s for s in reversed(_stated_job_skills(job))}.values())[::-1],
 		"skill_overlap": overlap,
 		"exact_skill_overlap": [m["job_skill"] for m in skill_matches if m["match_type"] == "exact"],
 		"semantic_skill_matches": [m for m in skill_matches if m["match_type"] == "semantic"],
 		"skill_match_count": len({m["candidate_skill"].casefold() for m in skill_matches}),
 		"retrieval_similarity_score": result.get("retrieval_similarity_score"),
 		"cross_encoder_score": result.get("cross_encoder_score"),
+		"relevance_score": result.get("relevance_score"),
 		"final_score": result.get("final_score"),
 		"reranker": result.get("reranker"),
+		# Career level / experience / qualification suitability used in re-ranking.
+		"fit": (result.get("suitability") or {}).get("fit"),
+		"suitability_score": (result.get("suitability") or {}).get("suitability"),
+		"job_level": (result.get("suitability") or {}).get("job_level"),
+		"required_years": (result.get("suitability") or {}).get("required_years"),
+		"required_degree": (result.get("suitability") or {}).get("required_degree"),
+		"fit_reasons": (result.get("suitability") or {}).get("reasons", []),
+		# "limited" when the posting lacks a description or skills: fit is shown as unverified.
+		"evidence": (result.get("suitability") or {}).get("evidence"),
+		"evidence_warnings": (result.get("suitability") or {}).get("evidence_warnings", []),
 		"rank": result.get("rank"),
 		"llm_reasoning": result.get("llm_reasoning"),
 	}
@@ -168,20 +186,32 @@ def get_matching_recommendations(
 			detail=f"Semantic matching is not available: {error}",
 		) from error
 
-	candidate_skills = current_user.get_skills_list()
+	# Profile skills plus job skills named anywhere in the CV (projects, certifications...).
+	candidate_skills = result.get("candidate_skills") or current_user.get_skills_list()
 	skill_matches = _skill_matches(result["items"], candidate_skills)
 	items = [_job_response(r, m) for r, m in zip(result["items"], skill_matches)]
+	stretch_results = result.get("stretch_items", [])
+	stretch_items = [_job_response(r, m) for r, m in zip(stretch_results, _skill_matches(stretch_results, candidate_skills))]
 	total_available = result["total_available"]
-	# Pages slice the reranked pool, which rerank_top_k can make smaller than the index.
+	# Pages slice the recommended jobs of the reranked pool (stretch roles come separately).
 	total_ranked = result.get("total_ranked", total_available)
 
 	return {
 		"total": len(items),
 		"total_available": total_available,
+		# Jobs recommended for this user's role, skills, CV experience and
+		# qualifications; the listing pages through these.
+		"total_recommended": result.get("total_recommended", total_ranked),
+		"total_stretch": result.get("total_stretch", 0),
+		"total_unverified": result.get("total_unverified", 0),
+		"candidate_level": result.get("candidate_level"),
+		"recommendation_threshold": result.get("recommendation_threshold"),
 		"total_ranked": total_ranked,
 		"page": result["page"],
 		"page_size": result["page_size"],
 		"total_pages": max(1, -(-total_ranked // result["page_size"])),
 		"items": items,
+		# Stretch roles (above the candidate's level), shown apart from the recommended pages.
+		"stretch_items": stretch_items,
 		"pipeline": "bge-m3-faiss-cross-encoder-llm",
 	}

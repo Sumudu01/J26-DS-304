@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from app.components.matching.models.embeddings import prepare_job_text
+from app.components.matching.models.suitability import requirements_text
 
 logger = logging.getLogger("emploreralk.components.matching")
 
@@ -35,6 +36,18 @@ DEFAULT_DENSE_WEIGHT = 0.5
 # 0.6 logits; BGE-M3 cosine noise between unrelated jobs is about 0.05.
 CROSS_ENCODER_MIN_RANGE = 2.0
 DENSE_MIN_RANGE = 0.05
+# With suitability factors, final = (floor + (1 - floor) * relevance) * requirement.
+# Every pooled job already passed the relevance threshold, so relevance only
+# moves the score within [0.75, 1] (up to 1.33x): it orders jobs of equal fit,
+# but cannot outweigh a real requirement gap.  With a 0.5 floor (2x) a suited
+# junior job with soft gaps (0.72) at the bottom of the pool scored 0.36,
+# below a Senior role for an entry-level candidate (up to 0.45).
+SUITABILITY_RELEVANCE_FLOOR = 0.75
+# Match labels on the integrated final score.  A Senior role for an
+# entry-level candidate has seniority 0.45, so its final score is at most
+# 0.45 and it is always a "stretch"; a fully suited job is at least "partial".
+STRONG_MATCH_SCORE = 0.65
+RECOMMEND_MATCH_SCORE = 0.5
 # Lines of the candidate text that are kept out of the Cross-Encoder query.
 # The raw CV dump would consume the 512-token budget and truncate the job
 # passage; the structured CV sections that carry the same facts are kept.
@@ -155,6 +168,8 @@ def rerank_jobs(
     model: Any = None,
     top_k: Optional[int] = None,
     dense_weight: Optional[float] = None,
+    suitability: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+    candidate_context: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Rerank dense retrieval results by fusing BGE-M3 and Cross-Encoder scores.
 
@@ -168,7 +183,17 @@ def rerank_jobs(
 
     Each result carries ``retrieval_similarity_score`` (BGE-M3 cosine),
     ``cross_encoder_score`` (raw logit, or None without a Cross-Encoder),
-    ``final_score`` (the fused score the ranking uses) and ``reranker``.
+    ``relevance_score`` (the fused semantic score), ``final_score`` (what the
+    ranking uses) and ``reranker``.
+
+    ``suitability`` maps job IDs to models.suitability.assess() results and
+    ``candidate_context`` holds the candidate's career facts.  When given, the
+    Cross-Encoder reads both, and ``final_score = integrated_score(...)``
+    combines relevance with the skills, seniority, experience and
+    qualification factors; each result's ``suitability["fit"]`` is then
+    match_label(final_score).  A semantically similar job whose requirements
+    the candidate does not meet therefore ranks, and is labelled, below jobs
+    they are actually suited to.
     """
     if not candidate_text or not str(candidate_text).strip():
         raise ValueError("candidate_text must not be empty")
@@ -187,15 +212,28 @@ def rerank_jobs(
     if not unique:
         return []
 
+    fits = [
+        (suitability or {}).get(_retrieved_value(item, "job_id")) for item in unique
+    ]
+    # Cross-Encoder input: the candidate's career facts are appended to the
+    # query and each job's requirements follow its title line (so they survive
+    # the 512-token truncation), letting the model attend to level and experience.
     query = rerank_query(candidate_text)
+    if candidate_context:
+        query = f"{query}\n{candidate_context}"
     pairs: list[list[str]] = []
-    for item in unique:
+    for item, fit in zip(unique, fits):
         job = _retrieved_value(item, "job")
         if job is None:
             raise ValueError(
                 f"retrieved job {_retrieved_value(item, 'job_id')!r} has no job record"
             )
-        pairs.append([query, prepare_job_text(job)])
+        requirements = requirements_text(fit) if fit else ""
+        passage = prepare_job_text(job)
+        if requirements:
+            title_line, _, rest = passage.partition("\n")
+            passage = f"{title_line}\n{requirements}\n{rest}" if rest else f"{title_line}\n{requirements}"
+        pairs.append([query, passage])
 
     encoder = model
     if encoder is None:
@@ -213,13 +251,19 @@ def rerank_jobs(
         final_scores = dense_scores
     else:
         try:
-            raw_scores = encoder.predict(pairs)
+            # Identical postings (same title and description, ~5% of the live
+            # data) give identical pairs: score each distinct pair once.
+            distinct: dict[tuple[str, str], int] = {}
+            for query_text, passage in pairs:
+                distinct.setdefault((query_text, passage), len(distinct))
+            distinct_pairs = [list(pair) for pair in distinct]
+            raw_scores = encoder.predict(distinct_pairs)
             scores = raw_scores.tolist() if hasattr(raw_scores, "tolist") else list(raw_scores)
-            if len(scores) != len(unique):
+            if len(scores) != len(distinct_pairs):
                 raise ValueError(
                     "Encoder returned a score count different from the number of jobs"
                 )
-            ce_scores = [float(score) for score in scores]
+            ce_scores = [float(scores[distinct[(q, p)]]) for q, p in pairs]
         except Exception as error:
             raise RuntimeError("Reranker failed to score the retrieved jobs") from error
         reranker = "cross-encoder"
@@ -231,9 +275,24 @@ def rerank_jobs(
             )
         ]
 
+    # A job that lists no skills gets the pool's average skills factor: a
+    # neutral 1.0 would rank it above jobs whose listed skills the candidate
+    # partly covers (seen live: an unrelated job with no skill list as "strong").
+    known_skills = [
+        fit["factors"]["skills"] for fit in fits
+        if fit and fit.get("factors") and fit["factors"].get("skills") is not None
+    ]
+    skills_default = sum(known_skills) / len(known_skills) if known_skills else None
+    adjusted = [
+        integrated_score(relevance, fit["factors"], skills_default=skills_default)
+        if fit and "factors" in fit
+        else integrated_score(relevance, None, legacy_fit=fit["suitability"]) if fit
+        else relevance
+        for relevance, fit in zip(final_scores, fits)
+    ]
     ranked = sorted(
-        zip(unique, dense_scores, ce_scores, final_scores),
-        key=lambda row: (row[3], row[1]),
+        zip(unique, dense_scores, ce_scores, final_scores, adjusted, fits),
+        key=lambda row: (row[4], row[1]),
         reverse=True,
     )
     if top_k is not None:
@@ -244,9 +303,67 @@ def rerank_jobs(
             "rank": rank,
             "retrieval_similarity_score": dense,
             "cross_encoder_score": ce,
+            "relevance_score": float(relevance),
             "final_score": float(final),
+            # The fit label is decided by the integrated final score.
+            "suitability": {**fit, "fit": evidence_label(match_label(final), fit)} if fit else None,
             "reranker": reranker,
             "job": _retrieved_value(item, "job"),
         }
-        for rank, (item, dense, ce, final) in enumerate(ranked, start=1)
+        for rank, (item, dense, ce, relevance, final, fit) in enumerate(ranked, start=1)
     ]
+
+
+def integrated_score(
+    relevance: float,
+    factors: Optional[Mapping[str, Optional[float]]],
+    *,
+    legacy_fit: Optional[float] = None,
+    skills_default: Optional[float] = None,
+) -> float:
+    """Final ranking score from semantic relevance and the suitability factors.
+
+        semantic    = 0.75 + 0.25 * relevance          (relevance in [0, 1])
+        requirement = min(seniority, experience) * qualification * skills * role
+        final       = semantic * requirement
+
+    Seniority and experience are hard requirements (the weaker one counts);
+    qualification and skills scale the score.  An unknown seniority,
+    experience or qualification factor is 1.0, so missing data is never held
+    against the candidate; an unknown skills factor is ``skills_default``
+    (the pool average), so a job without a skill list is neither penalised
+    nor favoured.
+    """
+    semantic = SUITABILITY_RELEVANCE_FLOOR + (1.0 - SUITABILITY_RELEVANCE_FLOOR) * relevance
+    if factors is None:
+        return semantic * float(legacy_fit if legacy_fit is not None else 1.0)
+    value = lambda name: 1.0 if factors.get(name) is None else float(factors[name])  # noqa: E731
+    skills = factors.get("skills")
+    skills = float(skills) if skills is not None else (skills_default if skills_default is not None else 1.0)
+    # "role" is the target-role alignment (models.role_alignment); unknown = 1.0.
+    requirement = min(value("seniority"), value("experience")) * value("qualification") * skills * value("role")
+    return semantic * requirement
+
+
+def match_label(final_score: float) -> str:
+    """strong / partial / stretch from the integrated final score."""
+    if final_score >= STRONG_MATCH_SCORE:
+        return "strong"
+    return "partial" if final_score >= RECOMMEND_MATCH_SCORE else "stretch"
+
+
+def evidence_label(label: str, fit: Mapping[str, Any]) -> str:
+    """The label after the evidence checks; the score and the order are unchanged.
+
+    'stretch' when the posting asks for a qualification the candidate has not
+    completed (and does not welcome students): such jobs are not listed as
+    matches.  'unverified' instead of strong / partial when the job gives too
+    little to check.  A stretch label stays, since it never claims a fit.
+    """
+    if fit.get("qualification_met") is False:
+        # A qualification the candidate has not completed, in a posting that
+        # does not welcome students: not a match, whatever the score.
+        return "stretch"
+    if fit.get("evidence") == "limited" and label in ("strong", "partial"):
+        return "unverified"
+    return label

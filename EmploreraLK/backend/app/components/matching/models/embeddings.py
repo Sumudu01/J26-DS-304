@@ -11,6 +11,10 @@ logger = logging.getLogger("emploreralk.components.matching")
 
 MODEL_NAME = "BAAI/bge-m3"
 DEFAULT_EMBED_MAX_TOKENS = 1024
+# Job statuses written by the forecasting pipeline that matching can index.
+# Semantic retrieval needs only the title/description, so jobs are usable as
+# soon as they are collected; processing adds normalized skills later.
+MATCHABLE_JOB_STATUSES = ("collected", "extracted", "processed")
 
 _model: Any = None
 _model_lock = threading.Lock()
@@ -354,6 +358,34 @@ def _job_skills(job_posting: Any) -> list[str]:
     return list(dict.fromkeys(skill for skill in skills if skill))
 
 
+def _stated_job_skills(job_posting: Any) -> list[str]:
+    """Skills the job posting itself names: _job_skills() minus implied ones.
+
+    The skill-processing agent adds ``implied_skills`` it infers ("Computer
+    Science", "Professional Competence", "Project Management"...), and
+    ``normalized_items`` repeats them.  They help the job text, but counting
+    them as skills "this job lists" overstated the list: one posting naming
+    18 skills was reported as listing 42, so the candidate's coverage looked
+    far lower than it was.
+    """
+    get_processed_skills = getattr(job_posting, "get_processed_skills", None)
+    processed = (
+        get_processed_skills()
+        if callable(get_processed_skills)
+        else _parse_json(_get_value(job_posting, "skills_processed"))
+    )
+    implied: set[str] = set()
+    if isinstance(processed, Mapping):
+        implied = {skill.casefold() for skill in _skill_items(processed.get("implied_skills"))}
+        stated = {
+            skill.casefold()
+            for key in ("canonical_skills", "core_skills")
+            for skill in _skill_items(processed.get(key))
+        }
+        implied -= stated   # a skill both stated and implied counts as stated
+    return [skill for skill in _job_skills(job_posting) if skill.casefold() not in implied]
+
+
 def prepare_job_text(job_posting: Any) -> str:
     """Prepare job-relevance text from an existing JobPosting-like object."""
     if job_posting is None:
@@ -488,6 +520,7 @@ def generate_embedding(text: str, model: Any = None) -> list[float]:
             clean_text,
             normalize_embeddings=True,
             convert_to_numpy=True,
+            show_progress_bar=False,
         )
         values = vector.tolist() if hasattr(vector, "tolist") else vector
         if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
@@ -519,6 +552,7 @@ def generate_embeddings(
             normalize_embeddings=True,
             convert_to_numpy=True,
             batch_size=batch_size,
+            show_progress_bar=False,
         )
         values = vectors.tolist() if hasattr(vectors, "tolist") else vectors
         if not isinstance(values, Sequence) or len(values) != len(clean_texts):
@@ -541,6 +575,63 @@ SEMANTIC_SKILL_THRESHOLD = 0.80
 _SKILL_CACHE_LIMIT = 20000
 _skill_vectors: dict[str, list[float]] = {}
 _skill_vectors_lock = threading.Lock()
+# Short-phrase vectors (skills, job-title domains) persist next to the FAISS
+# index: re-embedding them after every restart cost ~10 s on the first request.
+_PHRASE_CACHE_FILE = "phrase_vectors.npz"
+_phrase_cache_loaded = False
+
+
+def _phrase_cache_path() -> Optional[str]:
+    root = os.getenv("EMPLORERALK_MODEL_CACHE")
+    return os.path.join(root, "faiss_job_index", _PHRASE_CACHE_FILE) if root else None
+
+
+def _load_phrase_cache() -> None:
+    """Load persisted phrase vectors once, if they match the embedding settings."""
+    global _phrase_cache_loaded
+    if _phrase_cache_loaded:
+        return
+    with _skill_vectors_lock:
+        if _phrase_cache_loaded:
+            return
+        _phrase_cache_loaded = True
+        path = _phrase_cache_path()
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            import numpy as np
+
+            with np.load(path, allow_pickle=False) as data:
+                if json.loads(str(data["config"])) != embedding_config():
+                    logger.info("Phrase-vector cache was built with other embedding settings; ignoring it.")
+                    return
+                for key, vector in zip(data["keys"].tolist(), data["vectors"]):
+                    _skill_vectors.setdefault(key, vector.tolist())
+            logger.info("Loaded %d cached phrase vectors.", len(_skill_vectors))
+        except Exception as error:  # a corrupt cache only costs re-embedding
+            logger.warning("Could not load phrase-vector cache: %s", error)
+
+
+def save_phrase_cache() -> None:
+    """Persist the in-memory phrase vectors (called after background pre-warm)."""
+    path = _phrase_cache_path()
+    if not path:
+        return
+    with _skill_vectors_lock:
+        if not _skill_vectors:
+            return
+        keys = list(_skill_vectors)
+        vectors = [_skill_vectors[key] for key in keys]
+    try:
+        import numpy as np
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = f"{path}.tmp.npz"
+        np.savez(temp, keys=np.array(keys, dtype=str), vectors=np.asarray(vectors, dtype="float32"),
+                 config=np.array(json.dumps(embedding_config())))
+        os.replace(temp, path)
+    except Exception as error:
+        logger.warning("Could not save phrase-vector cache: %s", error)
 
 
 def _skill_embeddings(skills: Sequence[str], model: Any = None) -> dict[str, list[float]]:
@@ -549,6 +640,8 @@ def _skill_embeddings(skills: Sequence[str], model: Any = None) -> dict[str, lis
     The cache is keyed case-insensitively, but the original spelling is what
     gets embedded: lower-casing changes BGE-M3's input ("JS" vs "js").
     """
+    if model is None:
+        _load_phrase_cache()
     spellings: dict[str, str] = {}
     for skill in skills:
         text = _clean_text(skill)
@@ -711,7 +804,12 @@ def embed_processed_job_postings(
     model: Any = None,
     reuse: Optional[Mapping[Any, Sequence[float]]] = None,
 ) -> list[tuple[Any, list[float]]]:
-    """Embed processed JobPosting records from the forecasting database pipeline.
+    """Embed matchable JobPosting records from the forecasting database pipeline.
+
+    Processed jobs contribute their normalized skills; jobs the NLP/skill
+    agents have not reached yet are still embedded from their title and
+    description, so matching does not depend on that pipeline having run.
+    When a job is processed later its updated_at changes and it is re-embedded.
 
     ``reuse`` maps job IDs to vectors that are still valid (job unchanged and
     same embedding settings); only the remaining jobs are sent to BGE-M3.
@@ -725,10 +823,7 @@ def embed_processed_job_postings(
 
     query = (
         db.query(JobPosting)
-        .filter(
-            JobPosting.status == "processed",
-            JobPosting.skills_processed.isnot(None),
-        )
+        .filter(JobPosting.status.in_(MATCHABLE_JOB_STATUSES))
         .order_by(JobPosting.id)
     )
     if limit is not None:
@@ -754,7 +849,7 @@ def embed_processed_job_postings(
                     raise ValueError("empty text")
             except Exception as skip_reason:
                 logger.warning(
-                    "Skipping processed JobPosting %s: no normalized skills and "
+                    "Skipping JobPosting %s: no normalized skills and "
                     "fallback text is also empty (%s)",
                     job_posting.id,
                     skip_reason,
@@ -772,6 +867,14 @@ def embed_processed_job_postings(
         eligible_jobs.append(job_posting)
         texts.append(prepare_job_text(job_posting))
 
+    # Detach the jobs first: the rollback below would otherwise expire them,
+    # and the cached index must stay readable after this session closes.
+    if callable(getattr(db, "expunge", None)):
+        for job_posting in job_postings:
+            try:
+                db.expunge(job_posting)
+            except Exception:
+                pass
     if callable(getattr(db, "rollback", None)):
         try:
             db.rollback()
