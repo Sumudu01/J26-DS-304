@@ -13,4 +13,3 @@ api_router.include_router(forecast_router)
 api_router.include_router(notifications_router)
 api_router.include_router(matching_router)
 api_router.include_router(skill_gap_router)
-
