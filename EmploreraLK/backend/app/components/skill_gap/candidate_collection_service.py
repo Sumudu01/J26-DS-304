@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
 from app.components.skill_gap.models import CandidateCollectionRun, CandidateProfile
+from app.components.skill_gap.normalization import normalize_skills
 
 logger = logging.getLogger("emploreralk.skill_gap.candidate_collection")
 
@@ -233,10 +234,11 @@ def _profile_response(profile: CandidateProfile) -> dict[str, Any]:
 
 
 def _save_profile(db: Session, details: dict[str, Any], owner_user_id: int) -> tuple[CandidateProfile, bool]:
-    existing = db.query(CandidateProfile).filter(CandidateProfile.source_url == details["source_url"]).first()
+    existing = db.query(CandidateProfile).filter(
+        CandidateProfile.owner_user_id == owner_user_id,
+        CandidateProfile.source_url == details["source_url"],
+    ).first()
     if existing:
-        if existing.owner_user_id != owner_user_id:
-            raise CandidateCollectionError("This profile URL cannot be attached to this account.")
         return existing, False
     profile = CandidateProfile(
         owner_user_id=owner_user_id,
@@ -246,7 +248,7 @@ def _save_profile(db: Session, details: dict[str, Any], owner_user_id: int) -> t
         headline=details["headline"],
         location=details["location"],
         bio=details["bio"],
-        skills_json=json.dumps(details["skills"]),
+        skills_json=json.dumps(normalize_skills(details["skills"])),
         projects_json=json.dumps(details["projects"]),
         raw_json=json.dumps(details["raw_data"]),
     )

@@ -1,17 +1,26 @@
 import json
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, inspect, text
+from sqlalchemy import Column, DateTime, Index, Integer, String, Text, inspect, text
 from sqlalchemy.sql import func
 
 from app.core.database import Base
+from app.components.skill_gap.normalization import normalize_skills
 
 
 class CandidateProfile(Base):
     __tablename__ = "candidate_profiles"
+    __table_args__ = (
+        Index(
+            "uq_candidate_profiles_owner_source_url",
+            "owner_user_id",
+            "source_url",
+            unique=True,
+        ),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     owner_user_id = Column(Integer, nullable=False, index=True)
-    source_url = Column(String(1024), unique=True, nullable=False, index=True)
+    source_url = Column(String(1024), nullable=False, index=True)
     source = Column(String(50), nullable=False, index=True)
     full_name = Column(String(255), nullable=True, index=True)
     headline = Column(String(512), nullable=True)
@@ -31,7 +40,7 @@ class CandidateProfile(Base):
             "headline": self.headline,
             "location": self.location,
             "bio": self.bio,
-            "skills": json.loads(self.skills_json or "[]"),
+            "skills": normalize_skills(json.loads(self.skills_json or "[]")),
             "projects": json.loads(self.projects_json or "[]"),
             "raw_data": json.loads(self.raw_json or "{}"),
             "collected_at": self.collected_at,
@@ -76,3 +85,39 @@ def ensure_candidate_ownership_columns(bind) -> None:
                 f'CREATE INDEX IF NOT EXISTS "ix_{table_name}_owner_user_id" '
                 f'ON "{table_name}" (owner_user_id)'
             ))
+
+    if "candidate_profiles" not in existing_tables:
+        return
+
+    inspector = inspect(bind)
+    profile_columns = {column["name"] for column in inspector.get_columns("candidate_profiles")}
+    if not {"owner_user_id", "source_url"}.issubset(profile_columns):
+        return
+
+    preparer = bind.dialect.identifier_preparer
+    with bind.begin() as connection:
+        for constraint in inspector.get_unique_constraints("candidate_profiles"):
+            if constraint.get("column_names") == ["source_url"]:
+                if bind.dialect.name != "postgresql":
+                    raise RuntimeError(
+                        "Cannot remove the legacy global candidate URL constraint "
+                        f"'{constraint['name']}' on {bind.dialect.name}."
+                    )
+                constraint_name = preparer.quote(constraint["name"])
+                connection.execute(text(
+                    f'ALTER TABLE "candidate_profiles" DROP CONSTRAINT IF EXISTS {constraint_name}'
+                ))
+
+        for index in inspector.get_indexes("candidate_profiles"):
+            if (
+                index.get("unique")
+                and index.get("column_names") == ["source_url"]
+                and not index.get("duplicates_constraint")
+            ):
+                index_name = preparer.quote(index["name"])
+                connection.execute(text(f"DROP INDEX IF EXISTS {index_name}"))
+
+        connection.execute(text(
+            'CREATE UNIQUE INDEX IF NOT EXISTS "uq_candidate_profiles_owner_source_url" '
+            'ON "candidate_profiles" ("owner_user_id", "source_url")'
+        ))
