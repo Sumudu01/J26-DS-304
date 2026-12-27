@@ -9,14 +9,47 @@ class SkillGapAnalysisRequest(BaseModel):
     target_role: str = Field(min_length=1, max_length=255)
 
 
+class CandidateSkillsUpdateRequest(BaseModel):
+    skills: List[str] = Field(max_length=100)
+    manual_skills: Optional[List[str]] = Field(default=None, max_length=100)
+    legacy_skills: Optional[List[str]] = Field(default=None, max_length=100)
+
+
+class CandidateProfileDeleteRequest(BaseModel):
+    skills: List[str] = Field(max_length=100)
+    manual_skills: Optional[List[str]] = Field(default=None, max_length=100)
+    legacy_skills: Optional[List[str]] = Field(default=None, max_length=100)
+
+
 class SkillGapAnalysisResponse(BaseModel):
     target_role: str
+    relevant_postings_count: int
+    relevant_job_ids: List[str]
+    contributing_postings: List[dict[str, Any]]
+    skill_frequencies: List[dict[str, Any]]
+    requirements_refreshed_at: datetime
+    requirements_message: Optional[str] = None
     match_percentage: int
     matching_skills: List[str]
     missing_skills: List[str]
+    explicit_missing_skills: List[str]
+    potential_hidden_prerequisite_gaps: List[dict[str, Any]]
+    knowledge_graph: dict[str, Any]
+    explanation_paths: List[dict[str, Any]]
+    prerequisite_data_available: bool
     target_skills: List[str]
     graph_data: dict[str, Any]
     skill_roadmap: List[dict[str, Any]]
+
+
+class SemanticSkillGapAnalysisResponse(BaseModel):
+    target_role: str
+    target_skills: List[str]
+    exact_matches: List[dict[str, str]]
+    potential_semantic_matches: List[dict[str, Any]]
+    missing_skills: List[str]
+    semantic_matching_error: Optional[str] = None
+    similarity_threshold: float
 
 
 class CandidateCollectionRequest(BaseModel):

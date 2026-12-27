@@ -15,6 +15,62 @@ import {
 } from 'lucide-react'
 import ForceGraph2D from 'react-force-graph-2d'
 
+function getVerifiedGraphRelationships(knowledgeGraph, relationshipType, requirementLevel) {
+  const relationships = Array.isArray(knowledgeGraph?.relationships)
+    ? knowledgeGraph.relationships
+    : []
+  return relationships.filter(relationship =>
+    relationship.relationship_type === relationshipType &&
+    Array.isArray(relationship.evidence_sources) &&
+    relationship.evidence_sources.length > 0 &&
+    relationship.evidence_sources.every(evidence =>
+      evidence.verified === true &&
+      evidence.requirement_level === requirementLevel &&
+      typeof evidence.source_name === 'string' &&
+      evidence.source_name.trim() &&
+      typeof evidence.source_url === 'string' &&
+      evidence.source_url.startsWith('https://') &&
+      typeof evidence.evidence_scope === 'string' &&
+      evidence.evidence_scope.trim()
+    )
+  )
+}
+
+function getSkillKnowledgeGraphData(graphData, knowledgeGraph) {
+  if (!graphData) return null
+
+  const backendNodes = Array.isArray(knowledgeGraph?.nodes) ? knowledgeGraph.nodes : []
+  const existingNodes = Array.isArray(graphData.nodes) ? graphData.nodes : []
+  const nodesById = new Map()
+  backendNodes.forEach(node => {
+    nodesById.set(node.id, {
+      ...node,
+      group: node.is_explicitly_missing
+        ? 'missing_skill'
+        : node.candidate_has_skill
+          ? 'matched_skill'
+          : 'hidden_prerequisite',
+    })
+  })
+  existingNodes.forEach(node => {
+    nodesById.set(node.id, { ...nodesById.get(node.id), ...node })
+  })
+
+  const backendRelationships = Array.isArray(knowledgeGraph?.relationships)
+    ? knowledgeGraph.relationships
+    : []
+  const relationshipLinks = backendRelationships.map(relationship => ({
+    source: relationship.source,
+    target: relationship.target,
+    relationship_type: relationship.relationship_type,
+    evidence_sources: relationship.evidence_sources,
+  }))
+  return {
+    nodes: [...nodesById.values()],
+    links: [...(Array.isArray(graphData.links) ? graphData.links : []), ...relationshipLinks],
+  }
+}
+
 function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   const [activeTab, setActiveTab] = useState('demand') // 'demand', 'gap', 'path', 'matching', 'profile'
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
@@ -42,6 +98,38 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   const [hasSearched, setHasSearched] = useState(false)
   const [gapData, setGapData] = useState(null)
   const [gapError, setGapError] = useState('')
+  const [semanticGapData, setSemanticGapData] = useState(null)
+  const [semanticGapError, setSemanticGapError] = useState('')
+  const [isSearchingSemanticGap, setIsSearchingSemanticGap] = useState(false)
+  const gapAnalysisRequestId = useRef(0)
+  const semanticAnalysisRequestId = useRef(0)
+  const selectedRoleKey = String(user.target_role || '').trim().toLowerCase()
+  const userSkillsKey = Array.isArray(user.skills) ? user.skills.join(',') : user.skills || ''
+  const currentAnalysisInputKey = `${selectedRoleKey}|${userSkillsKey}`
+  const [gapAnalysisInputKey, setGapAnalysisInputKey] = useState('')
+  const [semanticAnalysisInputKey, setSemanticAnalysisInputKey] = useState('')
+  const gapDataForSelectedRole = gapData?.target_role?.trim().toLowerCase() === selectedRoleKey
+    && gapAnalysisInputKey === currentAnalysisInputKey
+    ? gapData
+    : null
+  const semanticGapDataForSelectedRole = semanticGapData?.target_role?.trim().toLowerCase() === selectedRoleKey
+    && semanticAnalysisInputKey === currentAnalysisInputKey
+    ? semanticGapData
+    : null
+  const relevantPrerequisiteRelationships = getVerifiedGraphRelationships(
+    gapDataForSelectedRole?.knowledge_graph,
+    'PREREQUISITE_FOR',
+    'required'
+  )
+  const recommendedBackgroundRelationships = getVerifiedGraphRelationships(
+    gapDataForSelectedRole?.knowledge_graph,
+    'RECOMMENDED_PRIOR_KNOWLEDGE',
+    'recommended'
+  )
+  const skillKnowledgeGraphData = getSkillKnowledgeGraphData(
+    gapDataForSelectedRole?.graph_data,
+    gapDataForSelectedRole?.knowledge_graph
+  )
   const [careerData, setCareerData] = useState(null)
   const [matchedJobs, setMatchedJobs] = useState([])
   const [matchingTotal, setMatchingTotal] = useState(0)
@@ -54,7 +142,6 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   const [appliedJobIds, setAppliedJobIds] = useState(new Set())
   const [jobSearchQuery, setJobSearchQuery] = useState('')
   const [isSearchingJobs, setIsSearchingJobs] = useState(false)
-  const [gapSearchQuery, setGapSearchQuery] = useState('')
   const [isSearchingGap, setIsSearchingGap] = useState(false)
 
   // Course Search states
@@ -79,7 +166,6 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
 
   const graphContainerRef = useRef(null)
   const [graphWidth, setGraphWidth] = useState(800)
-  const userSkillsKey = Array.isArray(user.skills) ? user.skills.join(',') : user.skills || ''
 
   useEffect(() => {
     Promise.resolve().then(() => {
@@ -116,25 +202,87 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
   }, [activeTab, user.target_role, userSkillsKey])
 
   const fetchGapAnalysis = async (targetRole = user.target_role) => {
+    const requestId = ++gapAnalysisRequestId.current
+    const requestedRole = String(targetRole || '').trim()
+    const requestInputKey = `${requestedRole.toLowerCase()}|${userSkillsKey}`
+    setGapData(null)
+    setGapAnalysisInputKey('')
     setIsSearchingGap(true)
     setGapError('')
+    fetchSemanticGapAnalysis(requestedRole)
     try {
       const res = await fetch(`${API_URL}/skill-gap`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ skills: user.skills, target_role: targetRole })
+        body: JSON.stringify({ skills: user.skills, target_role: requestedRole })
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || data.error || `Could not analyze this role (HTTP ${res.status})`)
+      if (requestId !== gapAnalysisRequestId.current) return
+      if (data.target_role?.trim().toLowerCase() !== requestedRole.toLowerCase()) {
+        throw new Error('The skill analysis returned results for a different target role.')
+      }
       setGapData(data)
+      setGapAnalysisInputKey(requestInputKey)
       // Re-fetch salary insights with accurate missing skills
       fetchSalaryInsights(data.missing_skills || [])
     } catch (e) {
+      if (requestId !== gapAnalysisRequestId.current) return
       console.error("Error loading gap analysis", e)
       setGapError(e.message || 'Could not load skill-gap analysis.')
     } finally {
-      setIsSearchingGap(false)
+      if (requestId === gapAnalysisRequestId.current) setIsSearchingGap(false)
     }
+  }
+
+  const fetchSemanticGapAnalysis = async (targetRole = user.target_role) => {
+    const requestId = ++semanticAnalysisRequestId.current
+    const requestedRole = String(targetRole || '').trim()
+    const requestInputKey = `${requestedRole.toLowerCase()}|${userSkillsKey}`
+    setSemanticGapData(null)
+    setSemanticAnalysisInputKey('')
+    setIsSearchingSemanticGap(true)
+    setSemanticGapError('')
+    try {
+      const response = await fetch(`${API_URL}/skill-gap/semantic-analysis`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ skills: user.skills, target_role: requestedRole }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || data.error || `Could not load semantic skill matches (HTTP ${response.status})`)
+      if (requestId !== semanticAnalysisRequestId.current) return
+      if (data.target_role?.trim().toLowerCase() !== requestedRole.toLowerCase()) {
+        throw new Error('The semantic analysis returned results for a different target role.')
+      }
+      setSemanticGapData(data)
+      setSemanticAnalysisInputKey(requestInputKey)
+    } catch (error) {
+      if (requestId !== semanticAnalysisRequestId.current) return
+      setSemanticGapData(null)
+      setSemanticGapError(error.message || 'Could not load semantic skill matches.')
+    } finally {
+      if (requestId === semanticAnalysisRequestId.current) setIsSearchingSemanticGap(false)
+    }
+  }
+
+  const applyReviewedSkills = (data) => {
+    onUpdateUser({ ...user, skills: data.skills })
+    setEditSkills(data.skills.join(', '))
+  }
+
+  const saveReviewedSkills = async (skills, manualSkills, legacySkills) => {
+    const response = await fetch(`${API_URL}/skill-gap/candidate-skills`, {
+      method: 'PUT',
+      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skills, manual_skills: manualSkills, legacy_skills: legacySkills }),
+    })
+    const data = await response.json()
+    if (!response.ok) {
+      throw new Error(data.detail || data.error || 'Could not save your reviewed skills.')
+    }
+    applyReviewedSkills(data)
+    return data
   }
 
   const fetchCareerPath = async () => {
@@ -1272,29 +1420,27 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
           {/* TAB 2: SKILL GAP DISCOVERY */}
           {activeTab === 'gap' && (
             <div className="space-y-6">
-              <CandidateProfileCollection />
+              <CandidateProfileCollection
+                savedSkills={Array.isArray(user.skills) ? user.skills : []}
+                onSaveSkills={saveReviewedSkills}
+                onSkillsUpdated={applyReviewedSkills}
+                onProfilesChanged={() => fetchGapAnalysis(user.target_role)}
+              />
 
               <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm">
                 <h2 className="text-base font-bold text-gray-900">Skill Gap Discovery & Target Alignment</h2>
                 <p className="text-xs text-gray-500 mt-1 mb-5">
-                  Search for a specific job title or role to dynamically analyze your current skills against its requirements.
+                  Analyze your accepted skills against current job-posting requirements for the selected profile target role.
                 </p>
-                <form 
-                  onSubmit={(e) => { e.preventDefault(); fetchGapAnalysis(gapSearchQuery || user.target_role); }}
-                  className="flex items-center gap-3"
-                >
-                  <div className="relative flex-1">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-                    <input
-                      type="text"
-                      value={gapSearchQuery}
-                      onChange={(e) => setGapSearchQuery(e.target.value)}
-                      placeholder={`Try searching for roles like "Data Scientist", "Backend Developer"... (Current Target: ${user.target_role})`}
-                      className="w-full pl-10 pr-4 py-2.5 text-sm bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-brand/20 focus:border-brand/40 outline-none transition-all placeholder:text-gray-400"
-                    />
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2.5 text-sm text-gray-700">
+                    <Target className="h-4 w-4 shrink-0 text-brand" />
+                    <span className="text-gray-500">Selected target role:</span>
+                    <strong className="truncate text-brand">{user.target_role || 'No target role selected'}</strong>
                   </div>
                   <button
-                    type="submit"
+                    type="button"
+                    onClick={() => fetchGapAnalysis(user.target_role)}
                     disabled={isSearchingGap}
                     className="px-5 py-2.5 bg-brand text-white text-sm font-semibold rounded-lg hover:bg-brand-dark transition-all shadow-sm disabled:opacity-50 flex items-center space-x-1.5"
                   >
@@ -1305,19 +1451,67 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                     )}
                     <span>{isSearchingGap ? 'Analyzing...' : 'Analyze Role'}</span>
                   </button>
-                  {gapSearchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => { setGapSearchQuery(''); fetchGapAnalysis(user.target_role); }}
-                      className="px-3 py-2.5 text-sm font-medium text-gray-500 hover:text-gray-700 border border-gray-200 rounded-lg hover:bg-gray-50 transition-all"
-                    >
-                      Reset
-                    </button>
-                  )}
-                </form>
+                </div>
               </div>
 
-              {gapData ? (
+              {(isSearchingSemanticGap || semanticGapDataForSelectedRole || semanticGapError) && (
+                <section className="bg-white p-5 sm:p-6 rounded-xl border border-gray-200 shadow-sm" aria-labelledby="semantic-skill-results-title">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 id="semantic-skill-results-title" className="text-sm font-bold text-gray-900">Skill match results</h2>
+                      <p className="mt-1 text-xs text-gray-500">Compared with skills observed across current relevant postings; this role-level sample does not mean every vacancy requires every skill. Exact matches are separated from embedding-based suggestions.</p>
+                    </div>
+                    {semanticGapDataForSelectedRole && <span className="rounded border border-gray-200 px-2 py-1 text-[10px] font-medium text-gray-500">Suggestion threshold {Math.round(semanticGapDataForSelectedRole.similarity_threshold * 100)}%</span>}
+                  </div>
+
+                  {semanticGapError && <p role="alert" className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{semanticGapError}</p>}
+                  {isSearchingSemanticGap ? (
+                    <div className="flex items-center gap-2 py-8 text-xs text-gray-500"><RefreshCw className="h-4 w-4 animate-spin" />Comparing profile skills with job requirements...</div>
+                  ) : semanticGapDataForSelectedRole ? (
+                    <>
+                      {semanticGapDataForSelectedRole.semantic_matching_error && (
+                        <p className="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                          Semantic suggestions are unavailable right now. Exact matches are still shown; unmatched requirements remain missing.
+                        </p>
+                      )}
+                      <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-3">
+                        <div className="min-w-0 border-t-2 border-emerald-500 pt-3">
+                          <h3 className="text-[11px] font-bold uppercase text-emerald-800">Exact matches ({semanticGapDataForSelectedRole.exact_matches.length})</h3>
+                          <ul className="mt-2 space-y-2">
+                            {semanticGapDataForSelectedRole.exact_matches.map((match) => (
+                              <li key={`${match.candidate_skill}-${match.required_skill}`} className="text-xs text-gray-700">{match.required_skill}</li>
+                            ))}
+                            {!semanticGapDataForSelectedRole.exact_matches.length && <li className="text-xs text-gray-400">No exact matches.</li>}
+                          </ul>
+                        </div>
+                        <div className="min-w-0 border-t-2 border-sky-500 pt-3">
+                          <h3 className="text-[11px] font-bold uppercase text-sky-800">Potential semantic matches ({semanticGapDataForSelectedRole.potential_semantic_matches.length})</h3>
+                          <ul className="mt-2 space-y-2">
+                            {semanticGapDataForSelectedRole.potential_semantic_matches.map((match) => (
+                              <li key={`${match.candidate_skill}-${match.required_skill}`} className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-700">
+                                <span>{match.candidate_skill} <span className="text-gray-400">to</span> {match.required_skill}</span>
+                                <span className="rounded bg-sky-50 px-2 py-0.5 font-semibold text-sky-800">{Math.round(match.similarity * 100)}%</span>
+                              </li>
+                            ))}
+                            {!semanticGapDataForSelectedRole.potential_semantic_matches.length && <li className="text-xs text-gray-400">No potential matches.</li>}
+                          </ul>
+                        </div>
+                        <div className="min-w-0 border-t-2 border-rose-500 pt-3">
+                          <h3 className="text-[11px] font-bold uppercase text-rose-800">Missing skills ({semanticGapDataForSelectedRole.missing_skills.length})</h3>
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {semanticGapDataForSelectedRole.missing_skills.map((skill) => (
+                              <span key={skill} className="rounded border border-rose-100 bg-rose-50 px-2 py-1 text-xs text-rose-800">{skill}</span>
+                            ))}
+                            {!semanticGapDataForSelectedRole.missing_skills.length && <span className="text-xs text-gray-400">No missing skills.</span>}
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
+                </section>
+              )}
+
+              {gapDataForSelectedRole ? (
                 <>
                   {/* Progress Gauge */}
                   <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm flex flex-col md:flex-row items-center gap-8">
@@ -1341,7 +1535,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                       <h2 className="text-base font-bold text-gray-900">
                         Skill Fit Diagnostics for target role: <span className="text-brand">{gapData.target_role}</span>
                       </h2>
-                      <p className="text-xs text-gray-500 mt-1">Based on comparison of your CV/profile skills vs aggregate requirements scraped from TopJobs, Indeed, and LinkedIn.</p>
+                      <p className="text-xs text-gray-500 mt-1">Compared with skills observed across current relevant job postings. Common requirements appear in at least two postings and 50% of relevant postings; occasional skills are shown separately and are not treated as required for every vacancy.</p>
                       
                       <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="bg-emerald-50/50 border border-emerald-100 rounded-lg p-3">
@@ -1356,19 +1550,196 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                           </div>
                         </div>
                         <div className="bg-red-50/50 border border-red-100 rounded-lg p-3">
-                          <span className="text-[11px] font-bold text-red-800 uppercase block mb-2">❌ Missing Skills ({gapData.missing_skills.length})</span>
+                          <span className="text-[11px] font-bold text-red-800 uppercase block mb-2">❌ Explicit Missing Job Skills ({(gapData.explicit_missing_skills || gapData.missing_skills || []).length})</span>
                           <div className="flex flex-wrap gap-1">
-                            {gapData.missing_skills.map((s, i) => (
+                            {(gapData.explicit_missing_skills || gapData.missing_skills || []).map((s, i) => (
                               <span key={i} className="px-2 py-0.5 bg-red-100 text-red-800 border border-red-200 text-xs font-semibold rounded">
                                 {s}
                               </span>
                             ))}
-                            {gapData.missing_skills.length === 0 && <span className="text-xs text-green-700 italic">You match all requirements!</span>}
+                            {!(gapData.explicit_missing_skills || gapData.missing_skills || []).length && <span className="text-xs text-green-700 italic">You match all requirements!</span>}
                           </div>
                         </div>
                       </div>
                     </div>
                   </div>
+
+                  {/* Graph-inferred prerequisite gaps and relationship evidence */}
+                  <section className="bg-white p-5 sm:p-6 rounded-xl border border-gray-200 shadow-sm" aria-labelledby="prerequisite-analysis-title">
+                    <div className="mb-4">
+                      <h3 id="prerequisite-analysis-title" className="text-sm font-bold text-gray-900">Prerequisite Gap Analysis</h3>
+                      {!gapData.prerequisite_data_available && (
+                        <p role="status" className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                          Prerequisite skill data is not yet available.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                        <div className="min-w-0 border-t-2 border-amber-500 pt-3">
+                          <h4 className="text-[11px] font-bold uppercase text-amber-800">
+                            Potential hidden prerequisite gaps ({(gapData.potential_hidden_prerequisite_gaps || []).length})
+                          </h4>
+                          <ul className="mt-2 space-y-3">
+                            {(gapData.prerequisite_data_available === true ? gapData.potential_hidden_prerequisite_gaps || [] : []).map((gap, index) => (
+                              <li key={`${gap.skill}-${index}`} className="rounded-md border border-amber-100 bg-amber-50/70 px-3 py-2 text-xs text-amber-950">
+                                <p className="font-semibold">Missing foundation: {gap.skill}</p>
+                                {(gap.explanations || []).map((explanation, explanationIndex) => (
+                                  <div key={`${explanation.explicit_missing_skill}-${explanationIndex}`} className="mt-2 border-t border-amber-200 pt-2">
+                                    <p>
+                                      Supports missing target skill: <strong>{explanation.explicit_missing_skill}</strong>
+                                    </p>
+                                    <p className="mt-1 text-amber-900">
+                                      Path: {(explanation.path || []).join(' → ')}
+                                    </p>
+                                    {(explanation.relationship_types || []).map((relationshipType, relationshipIndex) => (
+                                      <p key={`${relationshipType}-${relationshipIndex}`} className="mt-1 font-medium">
+                                        Relationship: {relationshipType}
+                                      </p>
+                                    ))}
+                                    {(explanation.evidence_sources || []).map((evidence, evidenceIndex) => (
+                                      <div key={`${evidence.source_url}-${evidenceIndex}`} className="mt-2 border-t border-amber-200/70 pt-2 text-[11px] text-amber-900">
+                                        <p className="font-medium">{evidence.source_name} · Verified required knowledge</p>
+                                        <p className="mt-0.5">{evidence.note}</p>
+                                        <p className="mt-0.5">{evidence.evidence_scope}</p>
+                                        <a
+                                          href={evidence.source_url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="mt-1 inline-block underline decoration-amber-400 underline-offset-2 hover:text-amber-950"
+                                        >
+                                          {evidence.source_url}
+                                        </a>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ))}
+                              </li>
+                            ))}
+                            {gapData.prerequisite_data_available !== true && (
+                              <li className="text-xs text-gray-400">Unavailable until prerequisite data is configured.</li>
+                            )}
+                            {gapData.prerequisite_data_available === true && !(gapData.potential_hidden_prerequisite_gaps || []).length && (
+                              <li className="text-xs text-gray-400">No hidden prerequisite gaps identified.</li>
+                            )}
+                          </ul>
+                        </div>
+
+                        <div className="min-w-0 border-t-2 border-sky-500 pt-3">
+                          <h4 className="text-[11px] font-bold uppercase text-sky-800">
+                            Verified prerequisite relationships for {gapData.target_role}
+                          </h4>
+                          <p className="mt-1 text-xs text-gray-500">
+                            Source-backed relationships that lead to skills required for this role.
+                          </p>
+                          <ul className="mt-3 space-y-3">
+                            {(gapData.prerequisite_data_available === true ? relevantPrerequisiteRelationships : []).map((relationship, index) => {
+                              const nodes = gapData.knowledge_graph?.nodes || []
+                              const sourceName = nodes.find((node) => node.id === relationship.source)?.name || relationship.source
+                              const targetName = nodes.find((node) => node.id === relationship.target)?.name || relationship.target
+                              return (
+                                <li key={`${relationship.source}-${relationship.target}-${index}`} className="rounded-md border border-sky-100 bg-sky-50/50 px-3 py-2 text-xs text-gray-700">
+                                  <p>
+                                    <span className="font-semibold">{sourceName}</span>
+                                    <span className="mx-1 text-gray-400">-&gt; {relationship.relationship_type} -&gt;</span>
+                                    <span className="font-semibold">{targetName}</span>
+                                  </p>
+                                  {(relationship.evidence_sources || []).map((evidence, evidenceIndex) => (
+                                    <div key={`${evidence.source_url}-${evidenceIndex}`} className="mt-2 border-t border-sky-100 pt-2 text-[11px] text-gray-600">
+                                      <p className="font-medium">{evidence.source_name} · {evidence.requirement_level}</p>
+                                      <p className="mt-0.5">{evidence.evidence_scope}</p>
+                                      <a
+                                        href={evidence.source_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="mt-1 inline-block text-sky-700 underline decoration-sky-300 underline-offset-2 hover:text-sky-900"
+                                      >
+                                        View source
+                                      </a>
+                                    </div>
+                                  ))}
+                                </li>
+                              )
+                            })}
+                            {gapData.prerequisite_data_available !== true && (
+                              <li className="text-xs text-gray-400">Unavailable until prerequisite data is configured.</li>
+                            )}
+                            {gapData.prerequisite_data_available === true && !relevantPrerequisiteRelationships.length && (
+                              <li className="text-xs text-gray-400">No source-backed prerequisite relationships match this target role.</li>
+                            )}
+                          </ul>
+                        </div>
+
+                        <div className="min-w-0 border-t-2 border-violet-500 pt-3 lg:col-span-2">
+                          <h4 className="text-[11px] font-bold uppercase text-violet-800">
+                            Recommended background knowledge
+                          </h4>
+                          <p className="mt-1 text-xs text-gray-500">
+                            Recommendations are learning-context guidance, not mandatory job prerequisites or hidden gaps.
+                          </p>
+                          <ul className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                            {recommendedBackgroundRelationships.map((relationship, index) => {
+                              const nodes = gapData.knowledge_graph?.nodes || []
+                              const sourceName = nodes.find(node => node.id === relationship.source)?.name || relationship.source
+                              const targetName = nodes.find(node => node.id === relationship.target)?.name || relationship.target
+                              return (
+                                <li key={`${relationship.source}-${relationship.target}-${index}`} className="rounded-md border border-violet-100 bg-violet-50/50 px-3 py-2 text-xs text-gray-700">
+                                  <p>
+                                    <span className="font-semibold">{sourceName}</span>
+                                    <span className="mx-1 text-gray-400">-&gt; {relationship.relationship_type} -&gt;</span>
+                                    <span className="font-semibold">{targetName}</span>
+                                  </p>
+                                  {(relationship.evidence_sources || []).map((evidence, evidenceIndex) => (
+                                    <div key={`${evidence.source_url}-${evidenceIndex}`} className="mt-2 border-t border-violet-100 pt-2 text-[11px] text-gray-600">
+                                      <p className="font-medium">{evidence.source_name} · Recommended background</p>
+                                      <p className="mt-0.5">{evidence.note}</p>
+                                      <p className="mt-0.5">{evidence.evidence_scope}</p>
+                                      <a
+                                        href={evidence.source_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="mt-1 inline-block text-violet-700 underline decoration-violet-300 underline-offset-2 hover:text-violet-900"
+                                      >
+                                        View source
+                                      </a>
+                                    </div>
+                                  ))}
+                                </li>
+                              )
+                            })}
+                            {!recommendedBackgroundRelationships.length && (
+                              <li className="text-xs text-gray-400">No verified recommended background relationships apply to the current missing skills.</li>
+                            )}
+                          </ul>
+                        </div>
+
+                        <div className="min-w-0 border-t-2 border-violet-500 pt-3 lg:col-span-2">
+                          <h4 className="text-[11px] font-bold uppercase text-violet-800">Verified prerequisite explanation paths</h4>
+                          <ul className="mt-2 space-y-2">
+                            {(gapData.prerequisite_data_available === true ? gapData.explanation_paths || [] : []).map((explanation, index) => (
+                              <li key={`${explanation.explicit_missing_skill}-${index}`} className="rounded-md bg-violet-50 px-3 py-2 text-xs text-gray-700">
+                                <span className="font-semibold">Why {explanation.explicit_missing_skill}?</span>
+                                <span className="ml-2">{(explanation.path || []).join(' -> ')}</span>
+                                {(explanation.evidence_sources || []).map((evidence, evidenceIndex) => (
+                                  <div key={`${evidence.source_url}-${evidenceIndex}`} className="mt-2 border-t border-violet-100 pt-2 text-[11px] text-gray-600">
+                                    <p>{evidence.evidence_scope}</p>
+                                    <a href={evidence.source_url} target="_blank" rel="noreferrer" className="mt-1 inline-block text-violet-700 underline decoration-violet-300 underline-offset-2 hover:text-violet-900">
+                                      {evidence.source_name}
+                                    </a>
+                                  </div>
+                                ))}
+                              </li>
+                            ))}
+                            {gapData.prerequisite_data_available !== true && (
+                              <li className="text-xs text-gray-400">Unavailable until prerequisite data is configured.</li>
+                            )}
+                            {gapData.prerequisite_data_available === true && !(gapData.explanation_paths || []).length && (
+                              <li className="text-xs text-gray-400">No explanation paths available.</li>
+                            )}
+                          </ul>
+                        </div>
+                    </div>
+                  </section>
 
                   {/* Skill Knowledge Graph */}
                   {gapData.graph_data && (
@@ -1376,13 +1747,20 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                       <h3 className="text-sm font-bold text-gray-900 mb-2 flex items-center space-x-2">
                         <span>Skill Relationship Knowledge Graph</span>
                       </h3>
-                      <p className="text-xs text-gray-500 mb-4">Visual mapping of your CV skills and aliases compared to the target role requirements.</p>
+                      <p className="text-xs text-gray-500 mb-2">Candidate and target-role skills are combined with only the verified knowledge-graph relationships returned for the current missing target skills.</p>
+                      <div className="mb-4 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-600" aria-label="Knowledge graph relationship legend">
+                        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-emerald-600" />Candidate skill</span>
+                        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-red-600" />Explicit missing job skill</span>
+                        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-blue-600" />Hidden foundation</span>
+                        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-sky-600" />Verified prerequisite edge</span>
+                        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-violet-600" />Recommended background edge</span>
+                      </div>
                       
                       <div ref={graphContainerRef} className="w-full h-[400px] rounded-lg border border-gray-100 bg-gray-50 overflow-hidden relative flex items-center justify-center">
                         <ForceGraph2D
                           width={graphWidth}
                           height={400}
-                          graphData={gapData.graph_data}
+                          graphData={skillKnowledgeGraphData || gapData.graph_data}
                           nodeAutoColorBy="group"
                           nodeLabel="name"
                           nodeCanvasObject={(node, ctx, globalScale) => {
@@ -1416,7 +1794,14 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                             const bckgDimensions = node.__bckgDimensions;
                             bckgDimensions && ctx.fillRect(node.x - bckgDimensions[0] / 2, node.y - bckgDimensions[1] / 2, ...bckgDimensions);
                           }}
-                          linkColor={() => '#cbd5e1'}
+                          linkColor={link => (
+                            link.relationship_type === 'PREREQUISITE_FOR'
+                              ? '#0284c7'
+                              : link.relationship_type === 'RECOMMENDED_PRIOR_KNOWLEDGE'
+                                ? '#7c3aed'
+                                : '#cbd5e1'
+                          )}
+                          linkLabel={link => link.relationship_type || ''}
                           linkDirectionalArrowLength={3.5}
                           linkDirectionalArrowRelPos={1}
                         />
@@ -1700,7 +2085,7 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
               </div>{/* end two-column grid */}
 
               {/* Course Recommendations */}
-              {gapData && (
+              {gapDataForSelectedRole && (
                 <div className="bg-white p-6 rounded-xl border border-gray-200 shadow-sm mt-6">
                   {/* Title and Scope Switcher */}
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between mb-4 gap-3">
@@ -1866,6 +2251,91 @@ function SeekerDashboard({ user, onUpdateUser, onLogout }) {
                 </form>
                 <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-gray-400"><Target className="h-3.5 w-3.5 text-brand" /><span>Matching against</span><span className="rounded-full bg-brand/5 px-2 py-0.5 font-semibold text-brand">{user.target_role || 'your target role'}</span><span className="hidden text-gray-300 sm:inline">|</span><span>Ranked by shared skills</span></div>
               </div>
+
+              <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-5" aria-labelledby="role-skills-title">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 id="role-skills-title" className="text-sm font-bold text-gray-900">Skills from current job postings</h3>
+                    <p className="mt-1 text-xs text-gray-500">
+                      Current observed requirements for {user.target_role || 'your target role'}; not every posting requires every skill. Tag counts show postings mentioning each skill.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      fetchGapAnalysis(user.target_role)
+                      fetchMatchingJobs(jobSearchQuery, matchingPage, matchingSource)
+                    }}
+                    disabled={isSearchingGap}
+                    className="flex items-center gap-1.5 rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-brand hover:bg-brand/5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSearchingGap ? 'animate-spin' : ''}`} />
+                    Refresh role requirements
+                  </button>
+                </div>
+                {gapError && <p role="alert" className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">{gapError}</p>}
+                {isSearchingGap && !gapData ? (
+                  <div className="mt-4 flex items-center gap-2 py-4 text-xs text-gray-500"><RefreshCw className="h-4 w-4 animate-spin" />Analyzing current job postings...</div>
+                ) : gapDataForSelectedRole ? (
+                  <>
+                    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-gray-500">
+                      <span><strong className="text-gray-800">{gapDataForSelectedRole.relevant_postings_count}</strong> relevant postings analyzed</span>
+                      {gapDataForSelectedRole.requirements_refreshed_at && <span>Refreshed {new Date(gapDataForSelectedRole.requirements_refreshed_at).toLocaleString()}</span>}
+                    </div>
+                    <p className="mt-3 text-[11px] font-semibold text-gray-600">Commonly observed skills (at least two postings and 50% of relevant postings)</p>
+                    {gapDataForSelectedRole.target_skills?.length ? (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {gapDataForSelectedRole.target_skills.map((skill) => {
+                          const frequency = (gapDataForSelectedRole.skill_frequencies || []).find(
+                            item => item.skill.toLowerCase() === skill.toLowerCase()
+                          )
+                          return (
+                            <span key={skill} title={frequency?.job_ids?.length ? `Found in job postings: ${frequency.job_ids.join(', ')}` : undefined} className="rounded-full border border-brand/15 bg-brand/5 px-2.5 py-1 text-xs font-medium text-brand">
+                              {skill}{frequency ? <span className="ml-1 text-brand/70">· {frequency.posting_count} ({frequency.posting_percentage}%)</span> : null}
+                            </span>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <p className="mt-3 rounded-md bg-gray-50 px-3 py-2 text-xs text-gray-500">
+                        {gapDataForSelectedRole.requirements_message || 'No usable job-posting skill data is available for this role.'}
+                      </p>
+                    )}
+                    {(gapDataForSelectedRole.skill_frequencies || []).some(item => item.requirement_level === 'occasional') && (
+                      <details className="mt-3 rounded-md border border-gray-200 px-3 py-2">
+                        <summary className="cursor-pointer text-xs font-semibold text-gray-600">Occasional skills (not treated as common requirements)</summary>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {gapDataForSelectedRole.skill_frequencies
+                            .filter(item => item.requirement_level === 'occasional')
+                            .map(item => (
+                              <span key={item.skill} title={`Found in job postings: ${(item.job_ids || []).join(', ')}`} className="rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs text-gray-600">
+                                {item.skill} · {item.posting_count} ({item.posting_percentage}%)
+                              </span>
+                            ))}
+                        </div>
+                      </details>
+                    )}
+                    {(gapDataForSelectedRole.contributing_postings || []).length > 0 && (
+                      <details className="mt-2 rounded-md border border-gray-200 px-3 py-2">
+                        <summary className="cursor-pointer text-xs font-semibold text-gray-600">Relevant job postings and contributed skills</summary>
+                        <ul className="mt-2 space-y-2 text-[11px] text-gray-600">
+                          {gapDataForSelectedRole.contributing_postings.map((posting, index) => (
+                            <li key={`${posting.job_id}-${index}`}>
+                              <span className="font-semibold">{posting.title}</span>
+                              {posting.job_id ? <span> · ID: {posting.job_id}</span> : null}
+                              {posting.search_keyword ? <span> · Search: {posting.search_keyword}</span> : null}
+                              {posting.relevance_reason ? <span> · Matched by: {posting.relevance_reason.replace(/_/g, ' ')}</span> : null}
+                              {posting.contributed_skills?.length ? <span className="block">Skills: {posting.contributed_skills.join(', ')}</span> : null}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </>
+                ) : (
+                  <p className="mt-3 text-xs text-gray-500">Role-specific requirements will appear after analysis.</p>
+                )}
+              </section>
 
               {matchingError && <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" /><div className="flex-1"><p className="font-bold">Matching service unavailable</p><p className="mt-0.5">{matchingError}</p></div><button type="button" onClick={() => fetchMatchingJobs(jobSearchQuery, matchingPage, matchingSource)} className="font-bold text-amber-900 underline">Retry</button></div>}
 
